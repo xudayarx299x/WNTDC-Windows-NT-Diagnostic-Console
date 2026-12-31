@@ -1,0 +1,16 @@
+name: Feature Request
+description: Suggest a new diagnostic module, telemetry metric, or native API integration
+title: "[Feature]: "
+labels: [ enhancement ]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or Diagnostic Need
+    validations:
+      required: true
+  - type: textarea
+    id: api
+    attributes:
+      label: Proposed Native Win32 / Registry / WMI / COM Source
+      placeholder: "No powershell.exe / pwsh.exe invocations"

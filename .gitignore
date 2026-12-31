@@ -1,0 +1,27 @@
+# .NET / Visual Studio / Build Outputs
+[Bb]in/
+[Oo]bj/
+[Pp]ublish/
+[Dd]ebug/
+[Rr]elease/
+x64/
+x86/
+.vs/
+.vscode/
+*.user
+*.suo
+*.cache
+*.log
+*.tmp
+*.pdb
+*.dmp
+
+# Generated audit exports
+Windows_NT_Diagnostic_Audit_*.txt
+Windows_NT_Diagnostic_Audit_*.json
+SHA256SUMS.txt
+
+# OS artifacts
+Thumbs.db
+Desktop.ini
+.DS_Store

@@ -1,0 +1,39 @@
+name: Bug Report
+description: Report a telemetry bug, crash, or UI issue in WNTDC
+title: "[Bug]: "
+labels: [ bug ]
+body:
+  - type: input
+    id: windows-version
+    attributes:
+      label: Windows Version & Build
+      placeholder: "e.g. Windows 11 Pro 24H2 / Build 26100"
+    validations:
+      required: true
+  - type: input
+    id: hardware
+    attributes:
+      label: Hardware (CPU / GPU / RAM)
+      placeholder: "e.g. i7-13620H / RTX 5060 / 16 GB DDR5"
+  - type: dropdown
+    id: privilege
+    attributes:
+      label: Execution Context
+      options:
+        - Administrator (Elevated)
+        - Standard User
+    validations:
+      required: true
+  - type: textarea
+    id: module
+    attributes:
+      label: Affected Module / Tab
+      placeholder: "e.g. Network Stack & DNS -> TCP Socket Table"
+    validations:
+      required: true
+  - type: textarea
+    id: details
+    attributes:
+      label: Expected vs Actual Behavior
+    validations:
+      required: true
