@@ -1,4 +1,4 @@
-<p align="center">
+﻿<p align="center">
   <img src="docs/assets/banner.jpg" alt="Windows NT Diagnostic Console v5.6.0 Banner" width="100%" />
 </p>
 
@@ -20,17 +20,17 @@
 
 ## Overview
 
-**Windows NT Diagnostic Console (WNTDC)** brings every diagnostic module from the original `Windows_NT_Diagnostic_Console_v5_5.ps1` script into a fast, interactive, dark enterprise desktop executable — **with zero `powershell.exe` or `pwsh.exe` runtime invocations**.
+**Windows NT Diagnostic Console (WNTDC)** brings every diagnostic module from the original `Windows_NT_Diagnostic_Console_v5_5.ps1` script into a fast, interactive, dark enterprise desktop executable â€” **with zero `powershell.exe` or `pwsh.exe` runtime invocations**.
 
 Instead of shelling out to slow script cmdlets or static text dumps, WNTDC queries Windows NT subsystems directly through native APIs, renders real-time telemetry with `Cascadia Mono` precision, and provides interactive tooling across 10 sidebar workspaces.
 
 ## Preview
 
 <p align="center">
-  <img src="docs/assets/screenshot-dashboard.png" alt="WNTDC Enterprise Dark Console Preview" width="100%" />
+  <img src="docs/assets/screenshot-dashboard.png?v=5.6.0" alt="WNTDC Enterprise Dark Console Preview" width="100%" />
 </p>
 
-> *Note: Screenshot captured from a live Windows 11 Pro host running WNTDC v5.5. The latest source tree removes the bottom event deck on the primary Dashboard so the full-height 3-column telemetry matrix displays every metric without truncation (accessible via `Event Logs & Forensics`).*
+> *Note: Screenshot captured from a live Windows 11 Pro host running WNTDC v5.6.0 — featuring the vector SVG/ICO emblem in the title bar, sidebar, and taskbar, default Read-Only guard, Audit Log button, collapsible 1m/5m/30m telemetry sparklines, and [Measured] GPU reporting.*
 
 ## Key Capabilities
 
@@ -83,47 +83,47 @@ publish\win-x64\WindowsNTDiagnosticConsole.exe
 
 ### Automated GitHub Actions Build
 
-This repository includes `.github/workflows/build.yml`. Every push to `main` (or manual workflow run) compiles `WindowsNTDiagnosticConsole.exe` on `windows-latest`, generates `SHA256SUMS.txt`, and uploads both as downloadable workflow artifacts. Pushing a version tag (e.g., `v5.5.0`) automatically publishes a GitHub Release with attached binaries.
+This repository includes `.github/workflows/build.yml`. Every push to `main` (or manual workflow run) compiles `WindowsNTDiagnosticConsole.exe` on `windows-latest`, generates `SHA256SUMS.txt`, and uploads both as downloadable workflow artifacts. Pushing a version tag (e.g., `WNTDC_v5.6.0`) automatically publishes a GitHub Release with attached binaries.
 
 ## Repository Layout
 
 ```text
 .
-├── .github/
-│   ├── workflows/build.yml          # Automated .NET 10 win-x64 build & release pipeline
-│   ├── ISSUE_TEMPLATE/              # Bug report & feature request forms
-│   └── PULL_REQUEST_TEMPLATE.md
-├── Assets/
-│   └── WNTDC-logo.jpg               # Embedded application logo
-├── docs/
-│   ├── assets/
-│   │   ├── banner.jpg               # README hero & GitHub social preview (upload in Repo Settings)
-│   │   ├── wntdc-logo.jpg           # High-contrast emblem avatar
-│   │   └── screenshot-dashboard.png # Live Windows 11 console screenshot
-│   ├── legacy/
-│   │   └── Windows_NT_Diagnostic_Console_v5_5.ps1
-│   └── BUILD_WINDOWS_EXE.md
-├── App.xaml / App.xaml.cs           # Dark enterprise resource dictionary & startup
-├── AppDiscovery.cs                  # Fast installed application indexer
-├── DiagnosticsEngine.cs             # Native Win32 / WMI / COM / PDH / NVML telemetry engine
-├── MainWindow.xaml / .xaml.cs       # Enterprise shell, Dashboard, Apps, Processes, Perf, Network
-├── MainWindow.Pages.cs              # Security, Storage, Services, Events, Power/ETW/Tools
-├── Models.cs                        # Strongly-typed telemetry & grid row models
-├── NativeMethods.cs                 # P/Invoke declarations
-├── WNTDC.csproj                     # .NET 10 single-file optimized project file
-├── app.manifest                     # Windows DPI & UAC manifest
-├── .gitignore
-├── .editorconfig
-├── CHANGELOG.md
-├── CONTRIBUTING.md
-├── SECURITY.md
-└── LICENSE
+â”œâ”€â”€ .github/
+â”‚   â”œâ”€â”€ workflows/build.yml          # Automated .NET 10 win-x64 build & release pipeline
+â”‚   â”œâ”€â”€ ISSUE_TEMPLATE/              # Bug report & feature request forms
+â”‚   â””â”€â”€ PULL_REQUEST_TEMPLATE.md
+â”œâ”€â”€ Assets/
+â”‚   â””â”€â”€ WNTDC-logo.jpg               # Embedded application logo
+â”œâ”€â”€ docs/
+â”‚   â”œâ”€â”€ assets/
+â”‚   â”‚   â”œâ”€â”€ banner.jpg               # README hero & GitHub social preview (upload in Repo Settings)
+â”‚   â”‚   â”œâ”€â”€ wntdc-logo.jpg           # High-contrast emblem avatar
+â”‚   â”‚   â””â”€â”€ screenshot-dashboard.png # Live Windows 11 console screenshot
+â”‚   â”œâ”€â”€ legacy/
+â”‚   â”‚   â””â”€â”€ Windows_NT_Diagnostic_Console_v5_5.ps1
+â”‚   â””â”€â”€ BUILD_WINDOWS_EXE.md
+â”œâ”€â”€ App.xaml / App.xaml.cs           # Dark enterprise resource dictionary & startup
+â”œâ”€â”€ AppDiscovery.cs                  # Fast installed application indexer
+â”œâ”€â”€ DiagnosticsEngine.cs             # Native Win32 / WMI / COM / PDH / NVML telemetry engine
+â”œâ”€â”€ MainWindow.xaml / .xaml.cs       # Enterprise shell, Dashboard, Apps, Processes, Perf, Network
+â”œâ”€â”€ MainWindow.Pages.cs              # Security, Storage, Services, Events, Power/ETW/Tools
+â”œâ”€â”€ Models.cs                        # Strongly-typed telemetry & grid row models
+â”œâ”€â”€ NativeMethods.cs                 # P/Invoke declarations
+â”œâ”€â”€ WNTDC.csproj                     # .NET 10 single-file optimized project file
+â”œâ”€â”€ app.manifest                     # Windows DPI & UAC manifest
+â”œâ”€â”€ .gitignore
+â”œâ”€â”€ .editorconfig
+â”œâ”€â”€ CHANGELOG.md
+â”œâ”€â”€ CONTRIBUTING.md
+â”œâ”€â”€ SECURITY.md
+â””â”€â”€ LICENSE
 ```
 
 ## GitHub Social Preview Setup
 
-1. Open your repository on GitHub → **Settings** → **General** → **Social preview**.
-2. Click **Edit** → **Upload an image...** and select `docs/assets/banner.jpg`.
+1. Open your repository on GitHub â†’ **Settings** â†’ **General** â†’ **Social preview**.
+2. Click **Edit** â†’ **Upload an image...** and select `docs/assets/banner.jpg`.
 3. Recommended repository **About** description:
    > `Enterprise-grade, zero-PowerShell Windows NT Diagnostic Console built with .NET 10 WPF, Win32 P/Invoke, Registry, WMI/COM & PDH.`
 4. Recommended GitHub **Topics**:
@@ -131,7 +131,7 @@ This repository includes `.github/workflows/build.yml`. Every push to `main` (or
 
 ## License
 
-Licensed under the [MIT License](LICENSE). Copyright © 2026 xudayarx299x.
+Licensed under the [MIT License](LICENSE). Copyright Â© 2026 xudayarx299x.
 
 ## v5.6.0 Technical Audit & Hardening Highlights
 
@@ -141,3 +141,4 @@ Licensed under the [MIT License](LICENSE). Copyright © 2026 xudayarx299x.
 - **Multi-Vendor GPU Telemetry**: Supports NVIDIA (`nvidia-smi`), AMD, and Intel WDDM counters with explicit `[Measured]` / `[WDDM]` / `[N/A]` origin tags.
 - **Native Resource Safety**: `SafeHandle`/`SafeHGlobalBuffer` wrappers, `ERROR_INSUFFICIENT_BUFFER` / `ERROR_MORE_DATA` retries, `WinVerifyTrust` cleanup, and x64 struct layout tests.
 - **CI, Tests & Audit**: See [`docs/AUDIT_AND_ROADMAP.md`](docs/AUDIT_AND_ROADMAP.md) and run `dotnet test tests/WNTDC.Tests/WNTDC.Tests.csproj -c Release`.
+
