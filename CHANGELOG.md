@@ -2,6 +2,26 @@
 
 All notable changes to **Windows NT Diagnostic Console (WNTDC)** are documented in this file.
 
+## [5.6.0] - 2026-12-31
+
+### Added
+- **Diagnostic Reliability Core (`DiagnosticsCore.cs`)**: `DiagnosticResult<T>` model distinguishing `Success`, `Empty`, `PermissionDenied`, `ApiFailure`, `Timeout`, `Unsupported`, and `Cancelled`, plus bounded thread-safe `DiagnosticLogger` (500-entry ring buffer + 2 MB rotated `%LocalAppData%\WNTDC\wntdc-diagnostics.log`) and header **Audit Log** viewer.
+- **Security & Least-Privilege Policy**: Default **Read-Only** mode toggle in the top bar; explicit guards and audit logging on process termination, service control, DNS changes, temp cleanup, and power plan changes; protected critical Windows service blocklist.
+- **Telemetry History & Visualization**: Bounded 1800-slot ring buffer (30 min @ 1s) with nullable sensor slots and collapsible 5-card `Polyline` sparkline strip (`1m` / `5m` / `30m`).
+- **Modular Sampling Scheduler**: `SamplingScheduler` with independent intervals, `CancellationToken`, non-overlapping `SemaphoreSlim(1,1)` guards, and race-free deferred disposal.
+- **Multi-Vendor GPU Detection**: `GetUnifiedGpuMetricsAsync()` covering NVIDIA (`nvidia-smi`), AMD, and Intel via WMI `Win32_VideoController` + `GPUEngine` counters with `MetricOrigin` tags (`[Measured]`, `[WDDM]`, `[N/A]`).
+- **Application Inventory Upgrade**: Narrower regexes, explicit dev/power-user allow-list, `AppDiscoveryConfig`, `Show Excluded` toggle, category filter, and `Source` / `Category` / `Exclusion Reason` columns.
+- **xUnit Tests & Audit Docs**: Added `tests/WNTDC.Tests/` and `docs/AUDIT_AND_ROADMAP.md`.
+
+### Fixed
+- Fixed unmanaged Unicode string leak in `VerifyBinarySignature` (`Marshal.DestroyStructure<WinTrustFileInfo>` + `WTD_STATEACTION_CLOSE`) and switched PE Authenticode extraction to `X509Certificate.CreateFromSignedFile` with narrowly scoped `SYSLIB0057`.
+- Added trailing `pSignatureSettings` field to `WinTrustData`, `out ulong` parameters to `GetSystemTimes`, and explicit `[MarshalAs(UnmanagedType.Bool)]` on `bOrder`.
+- Added `SafeWin32Handle`, `SafeScmHandle`, `SafeHGlobalBuffer`, `ERROR_INSUFFICIENT_BUFFER` (122) / `ERROR_MORE_DATA` (234) retry loops, and row bounds checks across `GetTcpConnections`, `GetUdpEndpointCount`, `GetArpTable`, `GetServices`, `GetKernelDrivers`, and `GetTokenPrivileges`.
+- Added per-call PID→path cache in `GetTcpConnections` and `QueryServiceStatus` stop polling on service restarts.
+- Fixed cross-thread WPF `AutoRefreshChk` access inside `SamplingScheduler` callbacks.
+- Removed global `<NoWarn>WPF0001;SYSLIB0057;CA1416</NoWarn>` from `WNTDC.csproj`; enabled `<Deterministic>true</Deterministic>` and `<AnalysisLevel>latest-recommended</AnalysisLevel>`.
+- Hardened `.github/workflows/build.yml` with vulnerability audit, Release build, xUnit tests, `SOURCE_REV.txt`, `SHA256SUMS.txt`, and tag-based GitHub Release uploads.
+
 ## [5.5.0] - 2026-12-30
 
 ### Added

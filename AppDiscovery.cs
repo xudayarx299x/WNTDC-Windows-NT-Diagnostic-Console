@@ -7,30 +7,49 @@ using Microsoft.Win32;
 namespace WntdcNative;
 
 /// <summary>
-/// Full port of DiscoverThirdPartyApps and Start-WntdcUserLevelApp from
-/// Windows_NT_Diagnostic_Console_v5_5.ps1 using pure .NET / Registry / WScript.Shell COM.
-/// Zero PowerShell invocations.
+/// Configurable application discovery filter policy.
+/// Keeps legitimate tools visible (VS Code, Windows Terminal, PowerToys, Sysinternals, Docker, etc.)
+/// while classifying services, helpers, updaters, and system components transparently.
+/// </summary>
+public sealed class AppDiscoveryConfig
+{
+    public bool ShowExcluded { get; set; }
+    public bool ExcludeServices { get; set; } = true;
+    public bool ExcludeHelpers { get; set; } = true;
+    public bool ExcludeUpdaters { get; set; } = true;
+    public bool ExcludeSystemComponents { get; set; } = true;
+    public List<string> CustomExcludePatterns { get; set; } = new();
+}
+
+/// <summary>
+/// Pure .NET / Registry / WScript.Shell COM application discovery engine (zero PowerShell).
+/// Classifies every discovered binary with Source, Category, Publisher, and ExclusionReason.
 /// </summary>
 public static class AppDiscovery
 {
-    private static readonly Regex ExcludeNameRegex = new(
-        @"^(uninstall|unins000|updater|update|setup|install|crash|reporter|vcredist|vc_redist|dxsetup|directx|edgeupdate|onedrive|cortana|diagnostics|readme|manual|license|website|feedback|error|daemon|bootstrap|unitycrashhandler|cephtmlengine|notification_helper|elevation_service|createdump|configsecuritypolicy|iediagcmd|ieinstal|imagingdevices|mpcmdrun|msedge_proxy|msinfo32|mssense|msi_ambientsilent|msi center sdk|msi nbfoundation service|easyanticheat_eos|easyanticheat|gameoverlayui|googleupdate|integratedoffice|msi_warningnotice|msi\.terminalserver|steamerrorreporter|steamservice|epicwebhelper|riotclientcrashhandler|vgtray|nvcontainer|nvfvsdksvc_x64|nvidia frameview sdk|officeclicktorun|appactions|compattelrunner|dismhost|presentmon_x64|program files|program files \(x86\)|common files|windows|system32|realtek|intel|amd)$",
+    // Narrow, targeted exclusions — never blindly hide legitimate dev/system utilities
+    private static readonly Regex UpdaterRegex = new(
+        @"^(updater|update|edgeupdate|googleupdate|officeclicktorun)$|(unins000|uninstall|updater|auto.?update|clicktorun|crashhandler|crashreporter|errorreporter)",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
-    private static readonly Regex ExcludeSubRegex = new(
-        @"(uninstall|unins000|crashhandler|crashreporter|updater|vcredist|vc_redist|dxsetup|configsecuritypolicy|iediagcmd|ieinstal|imagingdevices|mpcmdrun|msedge_proxy|msinfo32|mssense|nbfoundation|ambientsilent|center sdk|diagnostic|elevation_service|helper|easyanticheat|gameoverlayui|googleupdate|integratedoffice|warningnotice|terminalserver|errorreporter|webhelper|nvcontainer|nvfvsdksvc|frameview|officeclicktorun|clicktorun|telemetry|service|broker|agent|runner|realtek|ethernet controller|audio console|bluetooth|chipset|\bmei\b|\brst\b|dptf|nahimic|soundblaster|driver|redist|prereq|nmhproxy|language preferences)",
+    private static readonly Regex InstallerRegex = new(
+        @"^(setup|install|vcredist|vc_redist|dxsetup|directx|bootstrap|ieinstal|dismhost)$",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
-    private static readonly Regex ExcludePathRegex = new(
-        @"(\\Windows\\|\\Microsoft\\Edge|\\WindowsApps\\|\\Temp\\|\\Installer\\|\\Common Files\\|\\Windows Defender|\\Internet Explorer\\|\\Windows Mail\\|\\Windows Media Player\\|\\Windows NT\\|\\Windows Photo Viewer\\|\\Windows Security\\|\\WindowsPowerShell\\|\\ModifiableWindowsApps\\|\\Reference Assemblies\\|\\MSBuild\\|\\dotnet\\|\\PackageManagement\\|\\Windows Kits\\|\\Google\\Update\\|\\EasyAntiCheat|\\NVIDIA Corporation\\FrameViewSDK|\\NVIDIA Corporation\\NvContainer|\\Microsoft Shared\\ClickToRun|\\Realtek\\|\\Intel\\|\\AMD\\)",
+    private static readonly Regex HelperRegex = new(
+        @"(notification_helper|epicwebhelper|elevation_service|cephtmlengine|msedge_proxy|nmhproxy|gameoverlayui|unitycrashhandler|riotclientcrashhandler|nvcontainer|nvfvsdksvc|frameview)",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
-    private static readonly Regex PublisherExcludeRegex = new(
-        @"^(Microsoft|Microsoft Corporation|Windows|Realtek|Intel|Intel Corporation|Advanced Micro Devices)$",
+    private static readonly Regex ServiceBinRegex = new(
+        @"(nbfoundation|ambientsilent|terminalserver|mssense|mpcmdrun|compattelrunner|easyanticheat|vgtray|configsecuritypolicy|iediagcmd|createdump)",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly Regex SystemPathRegex = new(
+        @"(\\Windows\\System32\\|\\Windows\\SysWOW64\\|\\Windows\\WinSxS\\|\\Temp\\|\\Installer\\|\\WindowsPowerShell\\|\\Reference Assemblies\\|\\MSBuild\\|\\PackageManagement\\|\\Google\\Update\\|\\EasyAntiCheat|\\NVIDIA Corporation\\FrameViewSDK|\\NVIDIA Corporation\\NvContainer|\\Microsoft Shared\\ClickToRun)",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     private static readonly Regex DirExcludeRegex = new(
-        @"^(RECYCLE\.BIN|System Volume Information|Windows|ProgramData|Program Files|Program Files \(x86\)|Recovery|PerfLogs|Config\.Msi|MSI|NVIDIA Corporation|Microsoft|Common Files|Realtek|Intel|AMD|ModifiableWindowsApps|WindowsApps)$",
+        @"^(\$?RECYCLE\.BIN|System Volume Information|Windows|ProgramData|Recovery|PerfLogs|Config\.Msi|ModifiableWindowsApps)$",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     private static readonly Regex GenericExeRegex = new(
@@ -41,14 +60,21 @@ public static class AppDiscovery
         @"\s+\(x64\)|\s+\(x86\)|\s+\d+(\.\d+)+.*$",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
+    // Explicitly allowed Microsoft/Power-User tools that older blanket publisher bans used to hide
+    private static readonly Regex AllowListRegex = new(
+        @"^(Code|WindowsTerminal|wt|PowerToys|devenv|WinDbg|ProcessExplorer|procexp|procexp64|procmon|procmon64|Autoruns|Autoruns64|pwsh|dotnet|explorer|taskmgr)$",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
     private static readonly Dictionary<string, string> FriendlyMap = new(StringComparer.OrdinalIgnoreCase)
     {
         ["7zFM"] = "7-Zip File Manager",
         ["acad"] = "Autodesk AutoCAD",
+        ["Code"] = "Visual Studio Code",
+        ["wt"] = "Windows Terminal",
+        ["devenv"] = "Visual Studio",
         ["DefenderControl"] = "Defender Control",
         ["HoYoPlay"] = "HoYoPlay Launcher",
         ["gsudo"] = "Gsudo Elevation",
-        ["pwsh"] = "PowerShell 7 (x64)",
         ["Zen"] = "Zen Browser",
         ["chrome"] = "Google Chrome / Helium",
         ["GenshinImpact"] = "Genshin Impact",
@@ -58,34 +84,89 @@ public static class AppDiscovery
         ["NVDisplay.Container"] = "SKIP_INTERNAL"
     };
 
-    public static List<AppEntry> DiscoverApps()
+    public static List<AppEntry> DiscoverApps() => DiscoverAppsDetailed(new AppDiscoveryConfig { ShowExcluded = false });
+
+    public static List<AppEntry> DiscoverAppsDetailed(AppDiscoveryConfig? config = null)
     {
+        config ??= new AppDiscoveryConfig();
+        var customRegexes = new List<Regex>();
+        foreach (var pat in config.CustomExcludePatterns)
+        {
+            if (string.IsNullOrWhiteSpace(pat)) continue;
+            try { customRegexes.Add(new Regex(pat, RegexOptions.IgnoreCase | RegexOptions.Compiled)); }
+            catch (ArgumentException ex) { DiagnosticLogger.Log(LogSeverity.Warning, "AppDiscovery:CustomFilter", $"Invalid regex '{pat}': {ex.Message}"); }
+        }
+
         var list = new List<AppEntry>();
         var seenPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var seenNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-        void TryAdd(string name, string exePath)
+        (string Category, string Reason) Classify(string name, string procName, string exePath, bool isSystemComponent)
+        {
+            if (AllowListRegex.IsMatch(procName))
+                return ("Application", "");
+            if (isSystemComponent)
+                return ("SystemComponent", "Registry SystemComponent=1");
+            if (SystemPathRegex.IsMatch(exePath))
+                return ("SystemComponent", "System/Runtime path");
+            if (InstallerRegex.IsMatch(procName))
+                return ("Updater", "Installer/Redist executable");
+            if (UpdaterRegex.IsMatch(procName) || UpdaterRegex.IsMatch(name))
+                return ("Updater", "Updater/Uninstaller/Crash reporter");
+            if (HelperRegex.IsMatch(procName) || HelperRegex.IsMatch(name))
+                return ("Helper", "Companion helper process");
+            if (ServiceBinRegex.IsMatch(procName))
+                return ("Service", "Background service/agent binary");
+            foreach (var rx in customRegexes)
+            {
+                if (rx.IsMatch(name) || rx.IsMatch(procName) || rx.IsMatch(exePath))
+                    return ("Helper", $"Custom rule: {rx}");
+            }
+            return ("Application", "");
+        }
+
+        void TryAdd(string name, string exePath, string source, string publisher = "", bool isSystemComponent = false)
         {
             if (string.IsNullOrWhiteSpace(name) || string.IsNullOrWhiteSpace(exePath)) return;
             if (!exePath.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)) return;
-            if (ExcludePathRegex.IsMatch(exePath)) return;
             if (!File.Exists(exePath)) return;
 
             var procName = Path.GetFileNameWithoutExtension(exePath);
-            if (ExcludeNameRegex.IsMatch(procName) || ExcludeSubRegex.IsMatch(procName)) return;
-
             if (FriendlyMap.TryGetValue(procName, out var mapped))
             {
                 if (mapped == "SKIP_INTERNAL") return;
                 name = mapped;
             }
+            if (name.Length < 2) return;
 
-            if (name.Length < 2 || ExcludeNameRegex.IsMatch(name) || ExcludeSubRegex.IsMatch(name)) return;
-            if (seenPaths.Contains(exePath) || seenNames.Contains(name)) return;
+            var (category, reason) = Classify(name, procName, exePath, isSystemComponent);
+            var excluded = category switch
+            {
+                "Service" => config.ExcludeServices,
+                "Helper" => config.ExcludeHelpers,
+                "Updater" => config.ExcludeUpdaters,
+                "SystemComponent" => config.ExcludeSystemComponents,
+                _ => false
+            };
+
+            if (excluded && !config.ShowExcluded) return;
+            if (seenPaths.Contains(exePath)) return;
+            if (!excluded && seenNames.Contains(name)) return;
 
             seenPaths.Add(exePath);
-            seenNames.Add(name);
-            list.Add(new AppEntry { Name = name, ProcessName = procName, Path = exePath });
+            if (!excluded) seenNames.Add(name);
+
+            list.Add(new AppEntry
+            {
+                Name = name,
+                ProcessName = procName,
+                Path = exePath,
+                Source = source,
+                Category = category,
+                Publisher = publisher,
+                IsExcluded = excluded,
+                ExclusionReason = reason
+            });
         }
 
         // 1. Start Menu & Desktop .lnk shortcuts via WScript.Shell COM
@@ -97,15 +178,15 @@ public static class AppDiscovery
             {
                 wshObj = Activator.CreateInstance(shellType);
                 dynamic? wsh = wshObj;
-                var dirs = new[]
+                var dirs = new (string Path, string Source)[]
                 {
-                    Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), @"Microsoft\Windows\Start Menu\Programs"),
-                    Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), @"Microsoft\Windows\Start Menu\Programs"),
-                    Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory),
-                    Environment.GetFolderPath(Environment.SpecialFolder.CommonDesktopDirectory)
+                    (Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), @"Microsoft\Windows\Start Menu\Programs"), "StartMenu (All)"),
+                    (Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), @"Microsoft\Windows\Start Menu\Programs"), "StartMenu (User)"),
+                    (Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), "Desktop (User)"),
+                    (Environment.GetFolderPath(Environment.SpecialFolder.CommonDesktopDirectory), "Desktop (All)")
                 };
 
-                foreach (var dir in dirs)
+                foreach (var (dir, srcLabel) in dirs)
                 {
                     if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir)) continue;
                     foreach (var lnk in SafeEnumerateFiles(dir, "*.lnk", 4))
@@ -113,17 +194,23 @@ public static class AppDiscovery
                         try
                         {
                             var bName = Path.GetFileNameWithoutExtension(lnk).Trim();
-                            if (bName.Length < 2 || ExcludeNameRegex.IsMatch(bName) || ExcludeSubRegex.IsMatch(bName)) continue;
+                            if (bName.Length < 2) continue;
                             dynamic sc = wsh!.CreateShortcut(lnk);
                             string target = sc.TargetPath?.ToString() ?? "";
-                            TryAdd(bName, target);
+                            TryAdd(bName, target, srcLabel);
                         }
-                        catch { }
+                        catch (Exception ex)
+                        {
+                            DiagnosticLogger.Log(LogSeverity.Warning, "AppDiscovery:Lnk", $"{Path.GetFileName(lnk)}: {ex.Message}");
+                        }
                     }
                 }
             }
         }
-        catch { }
+        catch (Exception ex)
+        {
+            DiagnosticLogger.Log(LogSeverity.Warning, "AppDiscovery:WScript", ex.Message);
+        }
         finally
         {
             if (wshObj is not null)
@@ -133,14 +220,14 @@ public static class AppDiscovery
         }
 
         // 2. Uninstall Registry keys (HKLM, WOW6432Node, HKCU)
-        var regRoots = new (RegistryKey Root, string SubKey)[]
+        var regRoots = new (RegistryKey Root, string SubKey, string Source)[]
         {
-            (Registry.LocalMachine, @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"),
-            (Registry.LocalMachine, @"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall"),
-            (Registry.CurrentUser, @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall")
+            (Registry.LocalMachine, @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall", "Registry (HKLM)"),
+            (Registry.LocalMachine, @"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall", "Registry (WOW64)"),
+            (Registry.CurrentUser, @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall", "Registry (HKCU)")
         };
 
-        foreach (var (root, subKey) in regRoots)
+        foreach (var (root, subKey, srcLabel) in regRoots)
         {
             try
             {
@@ -155,23 +242,16 @@ public static class AppDiscovery
                         var dName = item.GetValue("DisplayName")?.ToString() ?? "";
                         if (string.IsNullOrWhiteSpace(dName)) continue;
                         dName = StripVersionRegex.Replace(dName, "").Trim();
-                        if (ExcludeNameRegex.IsMatch(dName) || ExcludeSubRegex.IsMatch(dName)) continue;
-                        if (Convert.ToInt32(item.GetValue("SystemComponent") ?? 0) == 1) continue;
-                        var pub = item.GetValue("Publisher")?.ToString() ?? "";
-                        if (PublisherExcludeRegex.IsMatch(pub)) continue;
+                        var sysComp = Convert.ToInt32(item.GetValue("SystemComponent") ?? 0) == 1;
+                        var pub = item.GetValue("Publisher")?.ToString()?.Trim() ?? "";
 
                         string exeCandidate = "";
                         var iconStr = item.GetValue("DisplayIcon")?.ToString() ?? "";
                         if (!string.IsNullOrWhiteSpace(iconStr))
                         {
                             var clean = iconStr.Split(',')[0].Replace("\"", "").Trim();
-                            if (clean.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) &&
-                                File.Exists(clean) &&
-                                !ExcludeSubRegex.IsMatch(clean) &&
-                                !ExcludePathRegex.IsMatch(clean))
-                            {
+                            if (clean.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) && File.Exists(clean))
                                 exeCandidate = clean;
-                            }
                         }
 
                         if (string.IsNullOrEmpty(exeCandidate))
@@ -182,7 +262,7 @@ public static class AppDiscovery
                                 foreach (var f in SafeEnumerateFiles(loc, "*.exe", 2))
                                 {
                                     var bn = Path.GetFileNameWithoutExtension(f);
-                                    if (!ExcludeNameRegex.IsMatch(bn) && !ExcludeSubRegex.IsMatch(bn))
+                                    if (!UpdaterRegex.IsMatch(bn) && !InstallerRegex.IsMatch(bn))
                                     {
                                         exeCandidate = f;
                                         break;
@@ -191,65 +271,77 @@ public static class AppDiscovery
                             }
                         }
 
-                        TryAdd(dName, exeCandidate);
+                        TryAdd(dName, exeCandidate, srcLabel, pub, sysComp);
                     }
-                    catch { }
+                    catch (Exception ex)
+                    {
+                        DiagnosticLogger.Log(LogSeverity.Warning, $"AppDiscovery:Reg:{childName}", ex.Message);
+                    }
                 }
             }
-            catch { }
+            catch (Exception ex)
+            {
+                DiagnosticLogger.Log(LogSeverity.Warning, $"AppDiscovery:{srcLabel}", ex.Message);
+            }
         }
 
         // 3. Program Files & Secondary Fixed Drive roots
-        var roots = new List<string>();
-        void AddRoot(string? p) { if (!string.IsNullOrWhiteSpace(p) && Directory.Exists(p)) roots.Add(p); }
+        var roots = new List<(string Path, string Source)>();
+        void AddRoot(string? p, string src) { if (!string.IsNullOrWhiteSpace(p) && Directory.Exists(p)) roots.Add((p, src)); }
 
-        AddRoot(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles));
-        AddRoot(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86));
-        AddRoot(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs"));
-        AddRoot(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "imput"));
+        AddRoot(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "ProgramFiles");
+        AddRoot(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86), "ProgramFiles (x86)");
+        AddRoot(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs"), "LocalPrograms");
+        AddRoot(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "imput"), "LocalApps");
 
         foreach (var drive in DriveInfo.GetDrives().Where(d => d.IsReady && d.DriveType == DriveType.Fixed))
         {
             if (drive.Name.StartsWith("C:\\", StringComparison.OrdinalIgnoreCase)) continue;
-            AddRoot(drive.Name);
-            AddRoot(Path.Combine(drive.Name, "Games"));
-            AddRoot(Path.Combine(drive.Name, "Program Files"));
-            AddRoot(Path.Combine(drive.Name, "Program Files (x86)"));
+            AddRoot(drive.Name, $"Drive {drive.Name.TrimEnd('\\')}");
+            AddRoot(Path.Combine(drive.Name, "Games"), $"Games ({drive.Name.TrimEnd('\\')})");
+            AddRoot(Path.Combine(drive.Name, "Program Files"), $"Drive {drive.Name.TrimEnd('\\')}");
+            AddRoot(Path.Combine(drive.Name, "Program Files (x86)"), $"Drive {drive.Name.TrimEnd('\\')}");
         }
 
-        foreach (var rootDir in roots.Distinct(StringComparer.OrdinalIgnoreCase))
+        foreach (var (rootDir, srcLabel) in roots.DistinctBy(r => r.Path, StringComparer.OrdinalIgnoreCase))
         {
             IEnumerable<string> subDirs;
             try { subDirs = Directory.EnumerateDirectories(rootDir); }
-            catch { continue; }
+            catch (Exception ex)
+            {
+                DiagnosticLogger.Log(LogSeverity.Warning, "AppDiscovery:Dir", $"{rootDir}: {ex.Message}");
+                continue;
+            }
 
             foreach (var folder in subDirs)
             {
                 try
                 {
-                    if (ExcludePathRegex.IsMatch(folder)) continue;
                     var folderName = Path.GetFileName(folder.TrimEnd('\\')).TrimStart('$');
                     if (DirExcludeRegex.IsMatch(folderName)) continue;
 
                     foreach (var exeFile in SafeEnumerateFiles(folder, "*.exe", 1))
                     {
                         var fi = new FileInfo(exeFile);
-                        if (fi.Length < 307_200) continue;
+                        if (fi.Length < 200_000) continue;
                         var bn = Path.GetFileNameWithoutExtension(exeFile);
-                        if (ExcludeNameRegex.IsMatch(bn) || ExcludeSubRegex.IsMatch(bn)) continue;
-                        if (ExcludePathRegex.IsMatch(exeFile)) continue;
-
                         string friendly = FriendlyMap.TryGetValue(bn, out var m) ? m
                             : (bn.Length > 3 && !GenericExeRegex.IsMatch(bn)) ? bn : folderName;
-                        TryAdd(friendly, exeFile);
+                        TryAdd(friendly, exeFile, srcLabel);
                         break;
                     }
                 }
-                catch { }
+                catch (Exception ex)
+                {
+                    DiagnosticLogger.Log(LogSeverity.Warning, "AppDiscovery:Scan", $"{folder}: {ex.Message}");
+                }
             }
         }
 
-        var sorted = list.OrderBy(a => a.Name, StringComparer.OrdinalIgnoreCase).ToList();
+        var sorted = list
+            .OrderBy(a => a.IsExcluded ? 1 : 0)
+            .ThenBy(a => a.Name, StringComparer.OrdinalIgnoreCase)
+            .ToList();
         for (var i = 0; i < sorted.Count; i++) sorted[i].Id = i + 1;
         RefreshRunningState(sorted);
         return sorted;
@@ -275,21 +367,26 @@ public static class AppDiscovery
     }
 
     /// <summary>
-    /// Exact port of Start-WntdcUserLevelApp: when running elevated, broker the launch
-    /// through the interactive Explorer shell so apps don't inherit Administrator privileges.
+    /// Broker user-level launches through Explorer when elevated so target apps never inherit admin tokens.
+    /// Logs every launch attempt to DiagnosticLogger.
     /// </summary>
     public static void LaunchUserLevelApp(string path)
     {
+        var elev = DiagnosticsEngine.IsElevated();
         if (!File.Exists(path))
+        {
+            DiagnosticLogger.AuditAction("LaunchApp", path, false, "File not found", elev);
             throw new FileNotFoundException($"Executable not found: {path}");
+        }
 
-        if (DiagnosticsEngine.IsElevated())
+        if (elev)
         {
             var explorer = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe");
             if (!File.Exists(explorer))
                 throw new FileNotFoundException($"Explorer shell not found: {explorer}");
 
-            var sessionId = Process.GetCurrentProcess().SessionId;
+            using var cur = Process.GetCurrentProcess();
+            var sessionId = cur.SessionId;
             var hasExplorer = Process.GetProcessesByName("explorer").Any(p =>
             {
                 try { return p.SessionId == sessionId; }
@@ -299,10 +396,12 @@ public static class AppDiscovery
                 throw new InvalidOperationException("No Explorer shell exists in this session to broker a standard-user launch.");
 
             Process.Start(new ProcessStartInfo(explorer, $"\"{path}\"") { UseShellExecute = true });
+            DiagnosticLogger.AuditAction("LaunchApp", path, true, "Brokered standard-user launch via Explorer", true);
             return;
         }
 
         Process.Start(new ProcessStartInfo(path) { UseShellExecute = true });
+        DiagnosticLogger.AuditAction("LaunchApp", path, true, "Launched directly in standard-user context", false);
     }
 
     public static void OpenInExplorer(string path)

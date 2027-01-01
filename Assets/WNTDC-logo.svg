@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <rect width="256" height="256" fill="#0B0E13"/>
+  <!-- Outer octagon (split metallic sheen) -->
+  <g fill="none" stroke-width="5.2" stroke-linejoin="miter">
+    <path d="M128,34 L82,34 L34,82 L34,174 L82,222 L128,222" stroke="#CFD5DD"/>
+    <path d="M128,34 L174,34 L222,82 L222,174 L174,222 L128,222" stroke="#9AA3B0"/>
+    <!-- Inner octagon -->
+    <path d="M128,48 L88,48 L48,88 L48,168 L88,208 L128,208" stroke="#CFD5DD"/>
+    <path d="M128,48 L168,48 L208,88 L208,168 L168,208 L128,208" stroke="#9AA3B0"/>
+  </g>
+  <!-- Steel-blue interlocking isometric frame -->
+  <g fill="none" stroke="#5E82B4" stroke-width="5.4" stroke-linejoin="miter" stroke-linecap="square">
+    <polyline points="156,60 62,128 156,196"/>
+    <polyline points="156,60 194,94 194,162 156,196"/>
+    <line x1="156" y1="60" x2="156" y2="104"/>
+    <line x1="156" y1="152" x2="156" y2="196"/>
+    <polyline points="194,94 156,128 194,162"/>
+  </g>
+  <!-- Silver interlocking isometric frame (exact mirror) -->
+  <g fill="none" stroke="#CFD5DD" stroke-width="5.4" stroke-linejoin="miter" stroke-linecap="square">
+    <polyline points="100,60 194,128 100,196"/>
+    <polyline points="100,60 62,94 62,162 100,196"/>
+    <line x1="100" y1="60" x2="100" y2="104"/>
+    <line x1="100" y1="152" x2="100" y2="196"/>
+    <polyline points="62,94 100,128 62,162"/>
+  </g>
+  <!-- Center weave overlay (blue crossing over silver on upper-right and lower-right) -->
+  <g fill="none" stroke="#5E82B4" stroke-width="5.4" stroke-linecap="butt">
+    <line x1="128" y1="80" x2="156" y2="60"/>
+    <line x1="100" y1="100" x2="128" y2="80"/>
+    <line x1="100" y1="156" x2="128" y2="176"/>
+  </g>
+  <!-- Center silver diagonal cross -->
+  <g fill="none" stroke="#CFD5DD" stroke-width="5.4" stroke-linecap="butt">
+    <line x1="100" y1="100" x2="156" y2="156"/>
+    <line x1="100" y1="156" x2="156" y2="100"/>
+  </g>
+</svg>

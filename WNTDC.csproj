@@ -6,11 +6,18 @@
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <ApplicationManifest>app.manifest</ApplicationManifest>
+    <ApplicationIcon>Assets\WNTDC-logo.ico</ApplicationIcon>
     <AssemblyName>WindowsNTDiagnosticConsole</AssemblyName>
     <RootNamespace>WntdcNative</RootNamespace>
-    <Version>5.5.0</Version>
+    <Version>5.6.0</Version>
+    <AssemblyVersion>5.6.0.0</AssemblyVersion>
+    <FileVersion>5.6.0.0</FileVersion>
     <Product>Windows NT Diagnostic Console</Product>
-    <NoWarn>$(NoWarn);WPF0001;SYSLIB0057;CA1416</NoWarn>
+    <Deterministic>true</Deterministic>
+    <ContinuousIntegrationBuild Condition="'$(CI)' == 'true'">true</ContinuousIntegrationBuild>
+    <EnableNETAnalyzers>true</EnableNETAnalyzers>
+    <AnalysisLevel>latest-recommended</AnalysisLevel>
+    <DefaultItemExcludes>$(DefaultItemExcludes);tests\**;docs\**</DefaultItemExcludes>
 
     <!-- Single-file optimized native release build -->
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
@@ -27,6 +34,7 @@
 
   <ItemGroup>
     <PackageReference Include="System.Management" Version="9.0.0" />
-    <Resource Include="Assets\WNTDC-logo.jpg" />
+    <Resource Include="Assets\WNTDC-logo.ico" />
+    <None Include="Assets\WNTDC-logo.svg" />
   </ItemGroup>
 </Project>

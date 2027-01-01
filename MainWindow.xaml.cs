@@ -35,7 +35,20 @@ public partial class MainWindow : Window
     private BenchmarkResult? _lastBench;
     private GpuMetrics? _lastGpu;
     private double _lastCpuPercent;
+    private double _lastRamPercent;
+    private double _lastCommitPercent;
+    private double? _lastDiskBusyPercent;
+    private double _lastDiskIoKbs;
+    private double _lastNetRxKbs;
+    private double _lastNetTxKbs;
+    private double? _lastTempC;
+    private readonly TelemetryHistoryBuffer _history = new();
+    private readonly SamplingScheduler _scheduler = new();
+    private TimeSpan _historyWindow = TimeSpan.FromMinutes(1);
+    private bool _showCharts = true;
+    private volatile bool _autoRefreshEnabled;
     private Action? _autoRefreshCallback;
+    private Action? _historyRedrawCallback;
     private int _pageGen;
 
     public MainWindow()
@@ -58,6 +71,7 @@ public partial class MainWindow : Window
         {
             _kpiTimer.Stop();
             _autoTimer.Stop();
+            _scheduler.Dispose();
             if (_engine.WprTraceOwnedByConsole)
             {
                 try { Task.Run(() => _engine.StopWprTraceAsync()).Wait(TimeSpan.FromSeconds(6)); } catch { }
@@ -78,8 +92,28 @@ public partial class MainWindow : Window
 
     private void AutoRefresh_Changed(object sender, RoutedEventArgs e)
     {
-        if (AutoRefreshChk.IsChecked == true) _autoTimer.Start();
+        if (AutoRefreshChk is null) return;
+        var enabled = AutoRefreshChk.IsChecked == true;
+        _autoRefreshEnabled = enabled;
+        if (enabled) _autoTimer.Start();
         else _autoTimer.Stop();
+    }
+
+    private void ReadOnly_Changed(object sender, RoutedEventArgs e)
+    {
+        if (ReadOnlyChk is null) return;
+        var isReadOnly = ReadOnlyChk.IsChecked != false;
+        SecurityPolicy.ReadOnlyMode = isReadOnly;
+        if (StatusText is null) return;
+        SetStatus(isReadOnly
+            ? "Read-Only diagnostic mode enabled (system-modifying actions blocked)."
+            : "Write/control actions UNLOCKED — explicit confirmation still required per action.");
+        UpdateStatusBadge();
+    }
+
+    private void OpenAuditLog_Click(object sender, RoutedEventArgs e)
+    {
+        ShowDetailDialog("WNTDC Diagnostic & Security Audit Log", DiagnosticLogger.FormatReport());
     }
 
     private void UpdateKpis()
@@ -96,6 +130,7 @@ public partial class MainWindow : Window
 
         KpiRam.Text = $"{ramPct}%";
         BarRam.Value = ramPct;
+        _lastRamPercent = ramPct;
         var ramBrush = LoadBrush(ramPct);
         KpiRam.Foreground = ramBrush;
         BarRam.Foreground = ramBrush;
@@ -104,13 +139,45 @@ public partial class MainWindow : Window
         {
             KpiProcs.Text = pi.ProcessCount.ToString("N0");
             KpiHandles.Text = $"{pi.HandleCount:N0} handles · {pi.ThreadCount:N0} threads";
+            if (pi.CommitLimit > 0)
+                _lastCommitPercent = Math.Clamp(100.0 * (double)pi.CommitTotal / (double)pi.CommitLimit, 0, 100);
         }
+
+        _history.Record(new TelemetrySample(
+            DateTime.UtcNow,
+            cpu,
+            ramPct,
+            _lastCommitPercent,
+            _lastGpu?.LoadPercentValue,
+            _lastGpu?.VramPercentValue,
+            _lastDiskBusyPercent,
+            _lastDiskIoKbs,
+            _lastNetRxKbs,
+            _lastNetTxKbs,
+            _lastTempC ?? _lastGpu?.TempCelsiusValue,
+            _lastGpu?.PowerWattsValue));
+        _historyRedrawCallback?.Invoke();
+
         var up = TimeSpan.FromMilliseconds(NativeMethods.GetTickCount64());
         KpiUptime.Text = $"{up.Days:00}d {up.Hours:00}h {up.Minutes:00}m {up.Seconds:00}s";
+        UpdateStatusBadge();
+    }
+
+    private void UpdateStatusBadge()
+    {
+        if (WprIndicator is null) return;
+        var errCnt = DiagnosticLogger.ErrorCount;
         WprIndicator.Text = _engine.WprTraceOwnedByConsole
             ? "ETW RECORDING ACTIVE"
-            : "WIN32 · REGISTRY · WMI · COM";
-        WprIndicator.Foreground = new SolidColorBrush(_engine.WprTraceOwnedByConsole ? ColCrit : ColSteel);
+            : errCnt > 0
+                ? $"WIN32 · {errCnt} LOGGED ERR{(errCnt == 1 ? "" : "S")}"
+                : SecurityPolicy.ReadOnlyMode
+                    ? "READ-ONLY · WIN32 · WMI · COM"
+                    : "CONTROL UNLOCKED · WIN32";
+        WprIndicator.Foreground = new SolidColorBrush(
+            _engine.WprTraceOwnedByConsole ? ColCrit :
+            errCnt > 0 ? ColWarn :
+            SecurityPolicy.ReadOnlyMode ? ColSteel : ColWarn);
     }
 
     private static SolidColorBrush LoadBrush(double pct) =>
@@ -118,7 +185,11 @@ public partial class MainWindow : Window
         pct >= 65 ? new SolidColorBrush(ColWarn) :
         new SolidColorBrush(ColNominal);
 
-    private void SetStatus(string text) => StatusText.Text = $"{DateTime.Now:HH:mm:ss}  |  {text}";
+    private void SetStatus(string text)
+    {
+        if (StatusText is null) return;
+        StatusText.Text = $"{DateTime.Now:HH:mm:ss}  |  {text}";
+    }
 
     private void Nav_Click(object sender, RoutedEventArgs e)
     {
@@ -162,6 +233,9 @@ public partial class MainWindow : Window
     {
         _activePage = page;
         _autoRefreshCallback = null;
+        _historyRedrawCallback = null;
+        if (page != "Dashboard")
+            _scheduler.Stop("dashboard-extended");
         var gen = Interlocked.Increment(ref _pageGen);
         foreach (var child in NavPanel.Children.OfType<Button>())
             child.Tag = null;
@@ -521,10 +595,11 @@ public partial class MainWindow : Window
     {
         var root = new Grid();
         root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
 
         // Compact Enterprise Quick-Navigation Bar (direct deep-links to all PS1 modules)
-        var actions = new WrapPanel { Margin = new Thickness(0, 0, 0, 8) };
+        var actions = new WrapPanel { Margin = new Thickness(0, 0, 0, 6) };
         actions.Children.Add(MakeButton("Applications", (_, _) => ShowPage("Apps"), "FluentPrimaryButton"));
         actions.Children.Add(MakeButton("Processes & DLLs", (_, _) => ShowPage("Processes")));
         actions.Children.Add(MakeButton("DNS Matrix", (_, _) => ShowPage("Network", initialTab: 0)));
@@ -538,7 +613,115 @@ public partial class MainWindow : Window
         actions.Children.Add(MakeButton("Battery & Thermals", (_, _) => ShowPage("PowerTools", initialTab: 0)));
         actions.Children.Add(MakeButton("Benchmark", (_, _) => ShowPage("Performance", initialTab: 3)));
         actions.Children.Add(MakeButton("ETW Capture", (_, _) => ShowPage("PowerTools", initialTab: 1)));
+
+        // Collapsible Real-Time Telemetry History Charts (1m / 5m / 30m)
+        var chartToggleBtn = MakeButton(_showCharts ? "Hide Charts" : "History Charts", (_, _) => { });
+        var winCombo = new ComboBox { Width = 74, Margin = new Thickness(0, 0, 6, 5) };
+        winCombo.Items.Add("1m");
+        winCombo.Items.Add("5m");
+        winCombo.Items.Add("30m");
+        winCombo.SelectedIndex = _historyWindow.TotalMinutes >= 30 ? 2 : _historyWindow.TotalMinutes >= 5 ? 1 : 0;
+        actions.Children.Add(chartToggleBtn);
+        actions.Children.Add(winCombo);
         root.Children.Add(actions);
+
+        var chartStrip = new Grid { Margin = new Thickness(0, 0, 0, 8), Visibility = _showCharts ? Visibility.Visible : Visibility.Collapsed };
+        for (var k = 0; k < 5; k++)
+        {
+            if (k > 0) chartStrip.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(8) });
+            chartStrip.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        }
+
+        static (Border Card, TextBlock Stats, System.Windows.Shapes.Polyline Line, Canvas Canvas) MakeSparkCard(string title, Color color)
+        {
+            var sp = new StackPanel();
+            var hdr = new Grid { Margin = new Thickness(0, 0, 0, 3) };
+            hdr.Children.Add(new TextBlock { Text = title, FontSize = 9.2, FontWeight = FontWeights.SemiBold, Foreground = new SolidColorBrush(ColLabel) });
+            var stats = new TextBlock { Text = "Waiting...", FontSize = 9.2, FontFamily = MonoFont, Foreground = new SolidColorBrush(ColValue), HorizontalAlignment = HorizontalAlignment.Right };
+            hdr.Children.Add(stats);
+            sp.Children.Add(hdr);
+            var canvas = new Canvas { Height = 28, ClipToBounds = true, Background = new SolidColorBrush(ColRecessed) };
+            var line = new System.Windows.Shapes.Polyline { Stroke = new SolidColorBrush(color), StrokeThickness = 1.4 };
+            canvas.Children.Add(line);
+            sp.Children.Add(canvas);
+            var card = new Border
+            {
+                Background = new SolidColorBrush(Color.FromRgb(18, 22, 29)),
+                BorderBrush = new SolidColorBrush(ColRule),
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(2),
+                Padding = new Thickness(8, 5, 8, 5),
+                Child = sp
+            };
+            return (card, stats, line, canvas);
+        }
+
+        var spCpu = MakeSparkCard("CPU %", ColNominal);
+        var spRam = MakeSparkCard("RAM / COMMIT", ColSteel);
+        var spGpu = MakeSparkCard("GPU %", Color.FromRgb(147, 130, 240));
+        var spDisk = MakeSparkCard("DISK KB/s", ColWarn);
+        var spNet = MakeSparkCard("NET RX+TX KB/s", Color.FromRgb(64, 196, 196));
+        Grid.SetColumn(spCpu.Card, 0); chartStrip.Children.Add(spCpu.Card);
+        Grid.SetColumn(spRam.Card, 2); chartStrip.Children.Add(spRam.Card);
+        Grid.SetColumn(spGpu.Card, 4); chartStrip.Children.Add(spGpu.Card);
+        Grid.SetColumn(spDisk.Card, 6); chartStrip.Children.Add(spDisk.Card);
+        Grid.SetColumn(spNet.Card, 8); chartStrip.Children.Add(spNet.Card);
+        Grid.SetRow(chartStrip, 1);
+        root.Children.Add(chartStrip);
+
+        void RenderSpark((Border Card, TextBlock Stats, System.Windows.Shapes.Polyline Line, Canvas Canvas) ui, TelemetrySeriesStats st, string unit, double? fixedMax = 100)
+        {
+            if (!st.HasData || st.Values.Length == 0)
+            {
+                ui.Stats.Text = "N/A";
+                ui.Stats.Foreground = new SolidColorBrush(ColLabel);
+                ui.Line.Points = new PointCollection();
+                return;
+            }
+            ui.Stats.Foreground = new SolidColorBrush(ColValue);
+            ui.Stats.Text = $"{st.Current:0.#}{unit} · Avg {st.Average:0.#}";
+            double w = ui.Canvas.ActualWidth > 10 ? ui.Canvas.ActualWidth : 180;
+            double h = ui.Canvas.ActualHeight > 6 ? ui.Canvas.ActualHeight - 4 : 24;
+            double maxVal = fixedMax ?? Math.Max(1.0, st.Peak ?? 1.0);
+            var pts = new PointCollection(st.Values.Length);
+            for (var i = 0; i < st.Values.Length; i++)
+            {
+                double x = st.Values.Length == 1 ? w : (double)i / (st.Values.Length - 1) * w;
+                double norm = Math.Clamp(st.Values[i] / maxVal, 0, 1);
+                double y = (h - norm * h) + 2;
+                pts.Add(new Point(x, y));
+            }
+            ui.Line.Points = pts;
+        }
+
+        void RedrawCharts()
+        {
+            if (_pageGen != gen || !_showCharts) return;
+            RenderSpark(spCpu, _history.GetSeriesStats(_historyWindow, s => s.CpuPercent), "%", 100);
+            RenderSpark(spRam, _history.GetSeriesStats(_historyWindow, s => s.RamPercent), "%", 100);
+            RenderSpark(spGpu, _history.GetSeriesStats(_historyWindow, s => s.GpuPercent), "%", 100);
+            RenderSpark(spDisk, _history.GetSeriesStats(_historyWindow, s => s.DiskIoKbs), "", null);
+            RenderSpark(spNet, _history.GetSeriesStats(_historyWindow, s => s.NetRxKbs + s.NetTxKbs), "", null);
+        }
+
+        chartToggleBtn.Click += (_, _) =>
+        {
+            _showCharts = !_showCharts;
+            chartStrip.Visibility = _showCharts ? Visibility.Visible : Visibility.Collapsed;
+            chartToggleBtn.Content = _showCharts ? "Hide Charts" : "History Charts";
+            if (_showCharts) RedrawCharts();
+        };
+        winCombo.SelectionChanged += (_, _) =>
+        {
+            _historyWindow = winCombo.SelectedIndex switch
+            {
+                1 => TimeSpan.FromMinutes(5),
+                2 => TimeSpan.FromMinutes(30),
+                _ => TimeSpan.FromMinutes(1)
+            };
+            RedrawCharts();
+        };
+        _historyRedrawCallback = RedrawCharts;
 
         // Full-Height 3-Column Enterprise Telemetry Matrix (NO cramped bottom box!)
         var cols = new Grid();
@@ -727,7 +910,7 @@ public partial class MainWindow : Window
             HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
             Content = cols
         };
-        Grid.SetRow(scroll, 1);
+        Grid.SetRow(scroll, 2);
         root.Children.Add(scroll);
 
         string pingResult = "";
@@ -814,9 +997,14 @@ public partial class MainWindow : Window
                         if (bat.ThermalZones.Count > 0)
                         {
                             var peak = bat.ThermalZones.OrderByDescending(z => z.Celsius).First();
+                            _lastTempC = peak.Celsius;
                             SetKv(vThermal, $"{peak.Celsius:0.0} °C  ({bat.ThermalZones.Count} ACPI zone{(bat.ThermalZones.Count == 1 ? "" : "s")})");
                         }
-                        else SetKv(vThermal, "Not exposed by firmware");
+                        else
+                        {
+                            _lastTempC = null;
+                            SetKv(vThermal, "Not exposed by firmware", ColLabel);
+                        }
                     });
                 });
             }
@@ -824,7 +1012,7 @@ public partial class MainWindow : Window
             _ = Task.Run(async () =>
             {
                 var snapTask = DiagnosticsEngine.CaptureExtendedSnapshotAsync(forceWmi);
-                var nvTask = DiagnosticsEngine.GetNvidiaMetricsAsync();
+                var nvTask = DiagnosticsEngine.GetUnifiedGpuMetricsAsync();
                 await Task.WhenAll(snapTask, nvTask);
                 var snap = snapTask.Result;
                 var nv = nvTask.Result;
@@ -853,17 +1041,36 @@ public partial class MainWindow : Window
                     SetKv(vPagefile, snap.Pagefile);
                     SetKv(vPfPeak, snap.PagefilePeak);
 
+                    var originTag = nv.Origin switch
+                    {
+                        MetricOrigin.Measured => "[Measured]",
+                        MetricOrigin.Estimated => "[WDDM]",
+                        _ => "[N/A]"
+                    };
                     SetKv(vGpu, snap.PrimaryGpu);
                     SetKv(vGpuSec, snap.SecondaryGpu);
-                    SetKv(vGpuVram, nv.Valid ? $"{nv.VramUsed} / {nv.VramTotal}" : $"Driver {snap.GpuDriver}", nv.Valid ? ColNominal : ColLabel);
-                    SetKv(vGpuTherm, nv.Valid ? $"{nv.Temp}  ·  {nv.Power}" : "Unavailable");
-                    SetKv(vGpuClk, nv.Valid ? $"C:{nv.CoreClock}  |  M:{nv.MemClock}  ·  {nv.PState}" : "Vendor telemetry unavailable");
+                    SetKv(vGpuVram, nv.VramTotal != "N/A" ? $"{nv.VramUsed} / {nv.VramTotal}  {originTag}" : $"Driver {snap.GpuDriver}  {originTag}", nv.Origin == MetricOrigin.Measured ? ColNominal : ColLabel);
+                    SetKv(vGpuTherm, nv.Temp != "N/A" || nv.Power != "N/A" ? $"{nv.Temp}  ·  {nv.Power}" : "Unavailable on adapter", nv.Temp != "N/A" ? ColValue : ColLabel);
+                    SetKv(vGpuClk, nv.CoreClock != "N/A" ? $"C:{nv.CoreClock}  |  M:{nv.MemClock}  ·  {nv.PState}" : $"{nv.Vendor} sensor telemetry unavailable", nv.CoreClock != "N/A" ? ColValue : ColLabel);
                     SetKv(vDisp, snap.Display);
                     SetKv(vGpuDrv, snap.GpuDriver);
-                    if (nv.Valid && double.TryParse(nv.GpuLoad.Replace("%", "").Trim(), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var gpuPct))
-                        SetGauge(gGpu.Bar, gGpu.Value, gpuPct, $"{gpuPct:0}% ({nv.PState})");
+                    if (nv.LoadPercentValue is { } gpuPct)
+                        SetGauge(gGpu.Bar, gGpu.Value, gpuPct, $"{gpuPct:0}% ({nv.Vendor} {originTag})");
                     else
-                        SetGauge(gGpu.Bar, gGpu.Value, 0, "N/A");
+                        SetGauge(gGpu.Bar, gGpu.Value, 0, $"N/A ({nv.Vendor})");
+
+                    static double ParseKbs(string raw)
+                    {
+                        var token = raw.Replace("KB/s", "", StringComparison.OrdinalIgnoreCase).Replace("MB/s", "", StringComparison.OrdinalIgnoreCase).Trim();
+                        if (!double.TryParse(token, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var val)) return 0;
+                        return raw.Contains("MB/s", StringComparison.OrdinalIgnoreCase) ? val * 1024.0 : val;
+                    }
+                    _lastNetRxKbs = ParseKbs(snap.NetRxKbs);
+                    _lastNetTxKbs = ParseKbs(snap.NetTxKbs);
+                    var ioParts = snap.DiskIo.Split('|');
+                    _lastDiskIoKbs = ioParts.Sum(p => ParseKbs(p.Replace("R:", "").Replace("W:", "").Trim()));
+                    if (double.TryParse(snap.DiskBusyPercent.Replace("%", "").Trim(), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var db))
+                        _lastDiskBusyPercent = db;
 
                     SetKv(vPhysDisks, $"{snap.PhysicalDiskCount} Drives  ({snap.PhysicalDiskTotalGb:0.0} GB Total)");
                     SetKv(vOtherVols, snap.OtherVolumesSummary);
@@ -893,7 +1100,18 @@ public partial class MainWindow : Window
 
         SetStatus("Initializing full-resolution enterprise telemetry...");
         RefreshDashboardTelemetry(forceRefresh, includeHardwareExtras: true);
-        _autoRefreshCallback = () => RefreshDashboardTelemetry(forceWmi: false, includeHardwareExtras: false);
+        _scheduler.Register("dashboard-extended", TimeSpan.FromSeconds(3), _ =>
+        {
+            if (_pageGen == gen && _autoRefreshEnabled)
+                Dispatcher.BeginInvoke(() =>
+                {
+                    if (_pageGen == gen && _autoRefreshEnabled)
+                        RefreshDashboardTelemetry(forceWmi: false, includeHardwareExtras: false);
+                });
+            return Task.CompletedTask;
+        });
+        _autoRefreshCallback = null;
+        RedrawCharts();
         return root;
     }
 
@@ -905,36 +1123,61 @@ public partial class MainWindow : Window
         var dock = new DockPanel();
         var bar = new WrapPanel { Margin = new Thickness(0, 0, 0, 8) };
         var search = MakeSearchBox("Filter by application name or executable path...");
-        var statusFilter = new ComboBox { Width = 140, Margin = new Thickness(0, 0, 6, 5) };
-        statusFilter.Items.Add("All Binaries");
+        var statusFilter = new ComboBox { Width = 128, Margin = new Thickness(0, 0, 6, 5) };
+        statusFilter.Items.Add("All States");
         statusFilter.Items.Add("Running Only");
         statusFilter.Items.Add("Stopped Only");
         statusFilter.SelectedIndex = 0;
 
+        var catFilter = new ComboBox { Width = 148, Margin = new Thickness(0, 0, 6, 5) };
+        catFilter.Items.Add("All Categories");
+        catFilter.Items.Add("Application");
+        catFilter.Items.Add("Service");
+        catFilter.Items.Add("Helper");
+        catFilter.Items.Add("Updater");
+        catFilter.Items.Add("SystemComponent");
+        catFilter.SelectedIndex = 0;
+
+        var showExcludedChk = new CheckBox
+        {
+            Content = "Show Excluded",
+            IsChecked = false,
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(4, 0, 8, 5),
+            ToolTip = "Include filtered services, helpers, updaters & system components with exclusion reasons"
+        };
+
         var countText = new TextBlock { VerticalAlignment = VerticalAlignment.Center, Foreground = new SolidColorBrush(ColLabel), FontFamily = MonoFont, FontSize = 11, Margin = new Thickness(6, 0, 0, 5) };
-        var emptyOverlay = MakeEmptyOverlay("Enumerating third-party application binaries...");
+        var emptyOverlay = MakeEmptyOverlay("Enumerating application binaries...");
         var grid = MakeGrid(
-            ("ID", "Id", 48),
-            ("Application Name", "Name", 240),
-            ("Process Image", "ProcessName", 150),
-            ("State", "Status", 90),
+            ("ID", "Id", 44),
+            ("Application Name", "Name", 200),
+            ("Category", "Category", 112),
+            ("Source", "Source", 122),
+            ("Process Image", "ProcessName", 130),
+            ("State", "Status", 78),
+            ("Exclusion Reason", "ExclusionReason", 170),
             ("Executable Path", "Path", 0));
 
         void ApplyFilter()
         {
             var q = search.Text.Trim();
             var mode = statusFilter.SelectedIndex;
+            var cat = catFilter.SelectedItem?.ToString() ?? "All Categories";
             var filtered = _appsCache.Where(a =>
-                (string.IsNullOrEmpty(q) || a.Name.Contains(q, StringComparison.OrdinalIgnoreCase) || a.Path.Contains(q, StringComparison.OrdinalIgnoreCase)) &&
-                (mode == 0 || (mode == 1 && a.IsRunning) || (mode == 2 && !a.IsRunning))).ToList();
+                (string.IsNullOrEmpty(q) || a.Name.Contains(q, StringComparison.OrdinalIgnoreCase) || a.Path.Contains(q, StringComparison.OrdinalIgnoreCase) || a.Source.Contains(q, StringComparison.OrdinalIgnoreCase)) &&
+                (mode == 0 || (mode == 1 && a.IsRunning) || (mode == 2 && !a.IsRunning)) &&
+                (cat == "All Categories" || a.Category.Equals(cat, StringComparison.OrdinalIgnoreCase))).ToList();
             grid.ItemsSource = filtered;
-            countText.Text = $"{filtered.Count} / {_appsCache.Count} indexed";
+            var excludedCount = _appsCache.Count(a => a.IsExcluded);
+            countText.Text = $"{filtered.Count} / {_appsCache.Count} indexed" + (excludedCount > 0 ? $" ({excludedCount} excluded)" : "");
             emptyOverlay.Text = filtered.Count == 0 ? "No applications match the active filter." : "";
             emptyOverlay.Visibility = filtered.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
         }
 
         search.TextChanged += (_, _) => ApplyFilter();
         statusFilter.SelectionChanged += (_, _) => ApplyFilter();
+        catFilter.SelectionChanged += (_, _) => ApplyFilter();
 
         void LaunchSelected()
         {
@@ -949,21 +1192,25 @@ public partial class MainWindow : Window
 
         void ScanAppsAsync()
         {
+            var includeExcluded = showExcludedChk.IsChecked == true;
             emptyOverlay.Text = "Scanning Start Menu, Desktop, Registry & fixed volumes...";
             emptyOverlay.Visibility = Visibility.Visible;
-            SetStatus("Indexing installed third-party applications...");
+            SetStatus("Indexing installed application binaries...");
             _ = Task.Run(() =>
             {
-                var found = AppDiscovery.DiscoverApps();
+                var found = AppDiscovery.DiscoverAppsDetailed(new AppDiscoveryConfig { ShowExcluded = includeExcluded });
                 Dispatcher.Invoke(() =>
                 {
                     if (_pageGen != gen) return;
                     _appsCache = found;
                     ApplyFilter();
-                    SetStatus($"Indexed {found.Count} third-party application binaries.");
+                    SetStatus($"Indexed {found.Count} binaries (excluded entries {(includeExcluded ? "shown" : "hidden")}).");
                 });
             });
         }
+
+        showExcludedChk.Checked += (_, _) => ScanAppsAsync();
+        showExcludedChk.Unchecked += (_, _) => ScanAppsAsync();
 
         grid.MouseDoubleClick += (_, _) => LaunchSelected();
         AttachContextMenu(grid,
@@ -975,6 +1222,8 @@ public partial class MainWindow : Window
 
         bar.Children.Add(search);
         bar.Children.Add(statusFilter);
+        bar.Children.Add(catFilter);
+        bar.Children.Add(showExcludedChk);
         bar.Children.Add(MakeButton("Launch Binary", (_, _) => LaunchSelected(), "FluentPrimaryButton"));
         bar.Children.Add(MakeButton("Open Directory", (_, _) =>
         {

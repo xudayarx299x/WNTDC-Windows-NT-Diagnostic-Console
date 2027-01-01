@@ -31,7 +31,7 @@ public sealed class DiagnosticsEngine
         "MsMpEng", "explorer"
     };
 
-    private long _prevIdle, _prevKernel, _prevUser;
+    private ulong _prevIdle, _prevKernel, _prevUser;
     private readonly Dictionary<int, (double CpuMs, long StartTicks, string Name)> _procCpuPrev = new();
     private DateTime _procSampleTime = DateTime.UtcNow;
 
@@ -107,35 +107,60 @@ public sealed class DiagnosticsEngine
 
     public double SampleCpuPercent()
     {
-        if (!NativeMethods.GetSystemTimes(out var idle, out var kernel, out var user)) return 0;
+        if (!NativeMethods.GetSystemTimes(out var idle, out var kernel, out var user))
+        {
+            var err = Marshal.GetLastWin32Error();
+            DiagnosticLogger.Log(LogSeverity.Warning, "GetSystemTimes", $"Win32 error {err}");
+            return 0;
+        }
         if (_prevKernel == 0)
         {
             _prevIdle = idle; _prevKernel = kernel; _prevUser = user;
             return 0;
         }
-        var total = (kernel - _prevKernel) + (user - _prevUser);
-        var idleDelta = idle - _prevIdle;
+        var kernelDelta = kernel >= _prevKernel ? kernel - _prevKernel : 0;
+        var userDelta = user >= _prevUser ? user - _prevUser : 0;
+        var idleDelta = idle >= _prevIdle ? idle - _prevIdle : 0;
+        var total = kernelDelta + userDelta;
         _prevIdle = idle; _prevKernel = kernel; _prevUser = user;
-        return total > 0 ? Math.Clamp(100.0 * (total - idleDelta) / total, 0, 100) : 0;
+        if (total == 0) return 0;
+        var busy = total >= idleDelta ? total - idleDelta : 0;
+        return Math.Clamp(100.0 * busy / total, 0, 100);
     }
 
     // =========================================================================
     // SAFE WMI & PROCESS HELPERS (ZERO POWERSHELL)
     // =========================================================================
-    private static List<ManagementObject> QueryWmi(string wql, string scope = @"root\CIMV2")
+    private static DiagnosticResult<List<ManagementObject>> QueryWmiResult(string wql, string scope = @"root\CIMV2", int timeoutSeconds = 4)
     {
+        var sw = Stopwatch.StartNew();
         var results = new List<ManagementObject>();
         try
         {
             using var searcher = new ManagementObjectSearcher(scope, wql);
-            searcher.Options.Timeout = TimeSpan.FromSeconds(4);
-            foreach (var obj in searcher.Get())
+            searcher.Options.Timeout = TimeSpan.FromSeconds(timeoutSeconds);
+            using var collection = searcher.Get();
+            foreach (var obj in collection)
             {
                 if (obj is ManagementObject mo) results.Add(mo);
             }
+            sw.Stop();
+            return results.Count > 0
+                ? DiagnosticResult<List<ManagementObject>>.Ok(results, $"WMI:{scope}", sw.Elapsed)
+                : DiagnosticResult<List<ManagementObject>>.Empty($"WMI:{scope}", $"Empty result for query: {wql}", sw.Elapsed);
         }
-        catch { }
-        return results;
+        catch (Exception ex)
+        {
+            sw.Stop();
+            foreach (var mo in results) try { mo.Dispose(); } catch { }
+            return DiagnosticResult<List<ManagementObject>>.FromException($"WMI:{scope} ({wql})", ex, sw.Elapsed);
+        }
+    }
+
+    private static List<ManagementObject> QueryWmi(string wql, string scope = @"root\CIMV2")
+    {
+        var res = QueryWmiResult(wql, scope);
+        return res.Data ?? new List<ManagementObject>();
     }
 
     private static string WmiStr(ManagementBaseObject obj, string prop, string fallback = "N/A")
@@ -846,13 +871,26 @@ public sealed class DiagnosticsEngine
             return mb < 1024.0 ? $"{mb:0} MB" : $"{mb / 1024.0:0.0} GB";
         }
 
-        var coreClk = double.TryParse(parts[5], NumberStyles.Float, CultureInfo.InvariantCulture, out var clkVal)
+        static double? parseNum(string s) =>
+            double.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out var v) ? v : null;
+
+        var vramTotalMb = parseNum(parts[0]);
+        var vramUsedMb = parseNum(parts[1]);
+        var loadPct = parseNum(parts[2]);
+        var tempC = parseNum(parts[3]);
+        var powerW = parseNum(parts[4]);
+        var coreClk = parseNum(parts[5]) is { } clkVal
             ? (clkVal <= 0 ? "0 MHz (Idle)" : $"{clkVal:0} MHz")
             : "N/A";
+        double? vramPct = vramTotalMb is > 0 && vramUsedMb is not null
+            ? Math.Clamp(100.0 * vramUsedMb.Value / vramTotalMb.Value, 0, 100)
+            : null;
 
         return new GpuMetrics
         {
             Valid = true,
+            Vendor = "NVIDIA",
+            Origin = MetricOrigin.Measured,
             VramTotal = fmtVram(parts[0]),
             VramUsed = fmtVram(parts[1]),
             GpuLoad = fmt(parts[2], "%"),
@@ -860,8 +898,97 @@ public sealed class DiagnosticsEngine
             Power = fmt(parts[4], " W"),
             CoreClock = coreClk,
             MemClock = fmt(parts[6], " MHz"),
-            PState = string.IsNullOrWhiteSpace(parts[7]) ? "N/A" : parts[7]
+            PState = string.IsNullOrWhiteSpace(parts[7]) ? "N/A" : parts[7],
+            LoadPercentValue = loadPct,
+            VramPercentValue = vramPct,
+            TempCelsiusValue = tempC,
+            PowerWattsValue = powerW
         };
+    }
+
+    /// <summary>
+    /// Unified GPU telemetry supporting NVIDIA (NVML/nvidia-smi), AMD, and Intel GPUs.
+    /// Uses nullable numeric fields and MetricOrigin so unsupported sensors are never reported as 0%.
+    /// </summary>
+    public static async Task<GpuMetrics> GetUnifiedGpuMetricsAsync()
+    {
+        var nv = await GetNvidiaMetricsAsync().ConfigureAwait(false);
+        if (nv.Valid) return nv;
+
+        return await Task.Run(() =>
+        {
+            string adapterName = "";
+            string vendor = "Unknown";
+            double? adapterRamMb = null;
+            foreach (var g in QueryWmi("SELECT Name, AdapterCompatibility, AdapterRAM FROM Win32_VideoController"))
+            {
+                using (g)
+                {
+                    var name = WmiStr(g, "Name", "");
+                    var compat = WmiStr(g, "AdapterCompatibility", "");
+                    if (string.IsNullOrEmpty(name)) continue;
+                    adapterName = name;
+                    if (name.Contains("NVIDIA", StringComparison.OrdinalIgnoreCase) || compat.Contains("NVIDIA", StringComparison.OrdinalIgnoreCase))
+                        vendor = "NVIDIA";
+                    else if (name.Contains("AMD", StringComparison.OrdinalIgnoreCase) || name.Contains("Radeon", StringComparison.OrdinalIgnoreCase) || compat.Contains("Advanced Micro", StringComparison.OrdinalIgnoreCase))
+                        vendor = "AMD";
+                    else if (name.Contains("Intel", StringComparison.OrdinalIgnoreCase) || compat.Contains("Intel", StringComparison.OrdinalIgnoreCase))
+                        vendor = "Intel";
+                    var ramBytes = WmiDbl(g, "AdapterRAM");
+                    if (ramBytes > 0) adapterRamMb = ramBytes / 1048576.0;
+                    if (vendor is "AMD" or "NVIDIA") break;
+                }
+            }
+
+            // Windows 10/11 WDDM GPU Engine utilization counter works across NVIDIA, AMD, and Intel
+            double? totalEngPct = null;
+            var engRows = QueryWmi("SELECT Name, UtilizationPercentage FROM Win32_PerfFormattedData_GPUPerformanceCounters_GPUEngine");
+            if (engRows.Count > 0)
+            {
+                double sum = 0;
+                foreach (var r in engRows)
+                {
+                    using (r)
+                    {
+                        var n = WmiStr(r, "Name", "");
+                        if (n.Contains("engtype_3D", StringComparison.OrdinalIgnoreCase))
+                            sum += WmiDbl(r, "UtilizationPercentage");
+                    }
+                }
+                totalEngPct = Math.Clamp(sum, 0, 100);
+            }
+
+            if (totalEngPct is null && string.IsNullOrEmpty(adapterName))
+            {
+                return new GpuMetrics
+                {
+                    Valid = false,
+                    Vendor = vendor,
+                    Origin = MetricOrigin.Unavailable,
+                    Error = nv.Error
+                };
+            }
+
+            return new GpuMetrics
+            {
+                Valid = totalEngPct is not null,
+                Vendor = vendor,
+                AdapterName = adapterName,
+                Origin = totalEngPct is not null ? MetricOrigin.Estimated : MetricOrigin.Unavailable,
+                Error = totalEngPct is not null ? "" : "Vendor thermal/clock sensors unavailable (WDDM counters returned empty)",
+                GpuLoad = totalEngPct is not null ? $"{totalEngPct.Value:0.#}%" : "N/A",
+                LoadPercentValue = totalEngPct,
+                VramTotal = adapterRamMb is > 0
+                    ? (adapterRamMb.Value >= 1024 ? $"{adapterRamMb.Value / 1024.0:0.0} GB" : $"{adapterRamMb.Value:0} MB")
+                    : "N/A",
+                VramUsed = "N/A",
+                Temp = "N/A",
+                Power = "N/A",
+                CoreClock = "N/A",
+                MemClock = "N/A",
+                PState = "WDDM"
+            };
+        }).ConfigureAwait(false);
     }
 
     // =========================================================================
@@ -956,17 +1083,35 @@ public sealed class DiagnosticsEngine
 
     public static (bool Ok, string Message) TerminateProcessSafe(int pid, string expectedName)
     {
+        var elev = IsElevated();
         if (pid <= 4 || ProtectedProcesses.Contains(expectedName))
-            return (false, $"[BLOCKED] '{expectedName}' (PID {pid}) is a protected Windows process.");
+        {
+            var blocked = $"[BLOCKED] '{expectedName}' (PID {pid}) is a protected Windows process.";
+            DiagnosticLogger.AuditAction("TerminateProcess", $"{expectedName}:{pid}", false, blocked, elev);
+            return (false, blocked);
+        }
+        var (allowed, reason) = SecurityPolicy.CheckActionAllowed("TerminateProcess", $"{expectedName} (PID {pid})", requiresElevation: false, elev);
+        if (!allowed) return (false, reason);
         try
         {
             using var p = Process.GetProcessById(pid);
             if (ProtectedProcesses.Contains(p.ProcessName))
-                return (false, $"[BLOCKED] '{p.ProcessName}' is protected.");
+            {
+                var blocked = $"[BLOCKED] '{p.ProcessName}' is protected.";
+                DiagnosticLogger.AuditAction("TerminateProcess", $"{p.ProcessName}:{pid}", false, blocked, elev);
+                return (false, blocked);
+            }
             p.Kill(entireProcessTree: false);
-            return (true, $"[OK] Terminated {p.ProcessName} (PID {pid}).");
+            var okMsg = $"[OK] Terminated {p.ProcessName} (PID {pid}).";
+            DiagnosticLogger.AuditAction("TerminateProcess", $"{p.ProcessName}:{pid}", true, okMsg, elev);
+            return (true, okMsg);
         }
-        catch (Exception ex) { return (false, $"[ERROR] {ex.Message}"); }
+        catch (Exception ex)
+        {
+            var errMsg = $"[ERROR] {ex.Message}";
+            DiagnosticLogger.AuditAction("TerminateProcess", $"{expectedName}:{pid}", false, errMsg, elev);
+            return (false, errMsg);
+        }
     }
 
     // =========================================================================
@@ -1148,9 +1293,15 @@ public sealed class DiagnosticsEngine
 
     public static async Task<(bool Ok, string Message)> SetAdapterDnsAsync(int ifIndex, string adapterName, string preset)
     {
-        if (!IsElevated()) return (false, "[BLOCKED] Changing DNS settings requires Administrator privileges.");
+        var elev = IsElevated();
+        var (allowed, reason) = SecurityPolicy.CheckActionAllowed("SetAdapterDns", $"{adapterName} -> {preset}", requiresElevation: true, elev);
+        if (!allowed) return (false, reason);
         var netsh = FindTool("netsh.exe");
-        if (netsh is null) return (false, "[ERROR] netsh.exe not found.");
+        if (netsh is null)
+        {
+            DiagnosticLogger.AuditAction("SetAdapterDns", adapterName, false, "netsh.exe not found", elev);
+            return (false, "[ERROR] netsh.exe not found.");
+        }
 
         string primary = "", secondary = "";
         bool isDhcp = false;
@@ -1166,23 +1317,43 @@ public sealed class DiagnosticsEngine
         if (isDhcp)
         {
             var (c, o, e) = await RunProcessAsync(netsh, $"interface ipv4 set dnsservers name=\"{adapterName}\" source=dhcp");
-            if (c != 0) return (false, $"[ERROR] {o} {e}".Trim());
+            if (c != 0)
+            {
+                var err = $"[ERROR] {o} {e}".Trim();
+                DiagnosticLogger.AuditAction("SetAdapterDns", $"{adapterName} -> DHCP", false, err, elev);
+                return (false, err);
+            }
         }
         else
         {
             var (c1, o1, e1) = await RunProcessAsync(netsh, $"interface ipv4 set dnsservers name=\"{adapterName}\" static {primary} primary validate=no");
-            if (c1 != 0) return (false, $"[ERROR] {o1} {e1}".Trim());
+            if (c1 != 0)
+            {
+                var err = $"[ERROR] {o1} {e1}".Trim();
+                DiagnosticLogger.AuditAction("SetAdapterDns", $"{adapterName} -> {preset}", false, err, elev);
+                return (false, err);
+            }
             await RunProcessAsync(netsh, $"interface ipv4 add dnsservers name=\"{adapterName}\" {secondary} index=2 validate=no");
         }
         NativeMethods.DnsFlushResolverCache();
         var updated = GetActivePhysicalAdapters().FirstOrDefault(a => a.IfIndex == ifIndex);
-        return (true, $"[OK] DNS updated & cache flushed. Verified: {updated?.Dns ?? preset}");
+        var okMsg = $"[OK] DNS updated & cache flushed. Verified: {updated?.Dns ?? preset}";
+        DiagnosticLogger.AuditAction("SetAdapterDns", $"{adapterName} -> {preset}", true, okMsg, elev);
+        return (true, okMsg);
     }
 
-    public static string FlushDnsNative() =>
-        NativeMethods.DnsFlushResolverCache()
+    public static string FlushDnsNative()
+    {
+        var elev = IsElevated();
+        var (allowed, reason) = SecurityPolicy.CheckActionAllowed("FlushDnsCache", "Local DNS Client", requiresElevation: false, elev);
+        if (!allowed) return reason;
+        var ok = NativeMethods.DnsFlushResolverCache();
+        var msg = ok
             ? "[OK] Windows DNS resolver cache cleared via dnsapi.dll."
-            : "[ERROR] DnsFlushResolverCache returned false.";
+            : $"[ERROR] DnsFlushResolverCache returned false (Win32 {Marshal.GetLastWin32Error()}).";
+        DiagnosticLogger.AuditAction("FlushDnsCache", "Local DNS Client", ok, msg, elev);
+        return msg;
+    }
 
     public static List<TcpConnectionRow> GetTcpConnections()
     {
@@ -1199,18 +1370,31 @@ public sealed class DiagnosticsEngine
         }
         finally { foreach (var p in procs) p.Dispose(); }
 
+        var pathCache = new Dictionary<int, string>();
         int size = 0;
-        _ = NativeMethods.GetExtendedTcpTable(IntPtr.Zero, ref size, true, NativeMethods.AF_INET, NativeMethods.TCP_TABLE_OWNER_PID_ALL, 0);
-        if (size <= 0) return list;
-
-        var buf = Marshal.AllocHGlobal(size);
-        try
+        var rc = NativeMethods.GetExtendedTcpTable(IntPtr.Zero, ref size, true, NativeMethods.AF_INET, NativeMethods.TCP_TABLE_OWNER_PID_ALL, 0);
+        if (size <= 4)
         {
-            if (NativeMethods.GetExtendedTcpTable(buf, ref size, true, NativeMethods.AF_INET, NativeMethods.TCP_TABLE_OWNER_PID_ALL, 0) != 0)
+            if (rc != 0 && rc != NativeMethods.ERROR_INSUFFICIENT_BUFFER)
+                DiagnosticLogger.Log(LogSeverity.Warning, "GetExtendedTcpTable", $"Probe returned {rc}");
+            return list;
+        }
+
+        var rowSize = Marshal.SizeOf<NativeMethods.MibTcpRowOwnerPid>();
+        for (var attempt = 0; attempt < 3; attempt++)
+        {
+            using var buf = new SafeHGlobalBuffer(size);
+            rc = NativeMethods.GetExtendedTcpTable(buf.Pointer, ref size, true, NativeMethods.AF_INET, NativeMethods.TCP_TABLE_OWNER_PID_ALL, 0);
+            if (rc == NativeMethods.ERROR_INSUFFICIENT_BUFFER && size > 4) continue;
+            if (rc != 0)
+            {
+                DiagnosticLogger.Log(LogSeverity.Warning, "GetExtendedTcpTable", $"Query failed with Win32 error {rc}");
                 return list;
-            int count = Marshal.ReadInt32(buf);
-            var ptr = IntPtr.Add(buf, 4);
-            var rowSize = Marshal.SizeOf<NativeMethods.MibTcpRowOwnerPid>();
+            }
+            int count = Marshal.ReadInt32(buf.Pointer);
+            int maxRows = Math.Max(0, (size - 4) / rowSize);
+            if (count > maxRows) count = maxRows;
+            var ptr = IntPtr.Add(buf.Pointer, 4);
             for (var i = 0; i < count; i++)
             {
                 var row = Marshal.PtrToStructure<NativeMethods.MibTcpRowOwnerPid>(ptr);
@@ -1227,6 +1411,11 @@ public sealed class DiagnosticsEngine
                     _ => row.state.ToString()
                 };
                 procMap.TryGetValue(row.owningPid, out var pName);
+                if (!pathCache.TryGetValue(row.owningPid, out var exePath))
+                {
+                    exePath = TryGetProcessPathFast(row.owningPid);
+                    pathCache[row.owningPid] = exePath;
+                }
                 var isExt = !remIp.StartsWith("127.") && remIp != "0.0.0.0";
                 list.Add(new TcpConnectionRow
                 {
@@ -1237,12 +1426,12 @@ public sealed class DiagnosticsEngine
                     State = state,
                     Pid = row.owningPid,
                     ProcessName = string.IsNullOrEmpty(pName) ? (row.owningPid <= 4 ? "System/Kernel" : $"PID {row.owningPid}") : pName,
-                    FilePath = TryGetProcessPathFast(row.owningPid),
+                    FilePath = exePath,
                     IsExternal = isExt
                 });
             }
+            break;
         }
-        finally { Marshal.FreeHGlobal(buf); }
         return list;
     }
 
@@ -1250,16 +1439,20 @@ public sealed class DiagnosticsEngine
     {
         int size = 0;
         _ = NativeMethods.GetExtendedUdpTable(IntPtr.Zero, ref size, false, NativeMethods.AF_INET, NativeMethods.UDP_TABLE_OWNER_PID, 0);
-        if (size <= 0) return 0;
-        var buf = Marshal.AllocHGlobal(size);
-        try
+        if (size <= 4) return 0;
+        for (var attempt = 0; attempt < 3; attempt++)
         {
-            if (NativeMethods.GetExtendedUdpTable(buf, ref size, false, NativeMethods.AF_INET, NativeMethods.UDP_TABLE_OWNER_PID, 0) != 0)
+            using var buf = new SafeHGlobalBuffer(size);
+            var rc = NativeMethods.GetExtendedUdpTable(buf.Pointer, ref size, false, NativeMethods.AF_INET, NativeMethods.UDP_TABLE_OWNER_PID, 0);
+            if (rc == NativeMethods.ERROR_INSUFFICIENT_BUFFER && size > 4) continue;
+            if (rc != 0)
+            {
+                DiagnosticLogger.Log(LogSeverity.Warning, "GetExtendedUdpTable", $"Query failed with Win32 error {rc}");
                 return 0;
-            return Math.Max(0, Marshal.ReadInt32(buf));
+            }
+            return Math.Max(0, Marshal.ReadInt32(buf.Pointer));
         }
-        catch { return 0; }
-        finally { Marshal.FreeHGlobal(buf); }
+        return 0;
     }
 
     public static List<ArpRow> GetArpTable()
@@ -1267,14 +1460,22 @@ public sealed class DiagnosticsEngine
         var list = new List<ArpRow>();
         int size = 0;
         _ = NativeMethods.GetIpNetTable(IntPtr.Zero, ref size, true);
-        if (size <= 0) return list;
-        var buf = Marshal.AllocHGlobal(size);
-        try
+        if (size <= 4) return list;
+        var rowSize = Marshal.SizeOf<NativeMethods.MibIpNetRow>();
+        for (var attempt = 0; attempt < 3; attempt++)
         {
-            if (NativeMethods.GetIpNetTable(buf, ref size, true) != 0) return list;
-            int count = Marshal.ReadInt32(buf);
-            var ptr = IntPtr.Add(buf, 4);
-            var rowSize = Marshal.SizeOf<NativeMethods.MibIpNetRow>();
+            using var buf = new SafeHGlobalBuffer(size);
+            var rc = NativeMethods.GetIpNetTable(buf.Pointer, ref size, true);
+            if (rc == NativeMethods.ERROR_INSUFFICIENT_BUFFER && size > 4) continue;
+            if (rc != 0)
+            {
+                DiagnosticLogger.Log(LogSeverity.Warning, "GetIpNetTable", $"Query failed with Win32 error {rc}");
+                return list;
+            }
+            int count = Marshal.ReadInt32(buf.Pointer);
+            int maxRows = Math.Max(0, (size - 4) / rowSize);
+            if (count > maxRows) count = maxRows;
+            var ptr = IntPtr.Add(buf.Pointer, 4);
             for (var i = 0; i < count; i++)
             {
                 var r = Marshal.PtrToStructure<NativeMethods.MibIpNetRow>(ptr);
@@ -1289,8 +1490,8 @@ public sealed class DiagnosticsEngine
                     InterfaceIndex = r.dwIndex
                 });
             }
+            break;
         }
-        finally { Marshal.FreeHGlobal(buf); }
         return list;
     }
 
@@ -1425,59 +1626,70 @@ public sealed class DiagnosticsEngine
                 return sc.Data;
         }
         var list = new List<ServiceRow>();
-        var scm = NativeMethods.OpenSCManagerW(null, null, NativeMethods.SC_MANAGER_ENUMERATE_SERVICE);
-        if (scm == IntPtr.Zero) return list;
-        try
+        using var scm = new SafeScmHandle(NativeMethods.OpenSCManagerW(null, null, NativeMethods.SC_MANAGER_ENUMERATE_SERVICE));
+        if (scm.IsInvalid)
         {
-            uint needed = 0, returned = 0, resume = 0;
-            NativeMethods.EnumServicesStatusExW(scm, 0, NativeMethods.SERVICE_WIN32, NativeMethods.SERVICE_STATE_ALL,
-                IntPtr.Zero, 0, out needed, out returned, ref resume, null);
-            if (needed == 0) return list;
-            var buf = Marshal.AllocHGlobal((int)needed);
-            try
-            {
-                resume = 0;
-                if (!NativeMethods.EnumServicesStatusExW(scm, 0, NativeMethods.SERVICE_WIN32, NativeMethods.SERVICE_STATE_ALL,
-                        buf, needed, out _, out returned, ref resume, null))
-                    return list;
-
-                var size = Marshal.SizeOf<NativeMethods.EnumServiceStatusProcess>();
-                using var svcRoot = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Services");
-                for (var i = 0; i < returned; i++)
-                {
-                    var s = Marshal.PtrToStructure<NativeMethods.EnumServiceStatusProcess>(IntPtr.Add(buf, i * size));
-                    var name = Marshal.PtrToStringUni(s.lpServiceName) ?? "";
-                    var display = Marshal.PtrToStringUni(s.lpDisplayName) ?? name;
-                    var state = s.dwCurrentState switch
-                    {
-                        1 => "Stopped", 2 => "StartPending", 3 => "StopPending", 4 => "Running",
-                        5 => "ContinuePending", 6 => "PausePending", 7 => "Paused", _ => s.dwCurrentState.ToString()
-                    };
-                    string startMode = "Unknown", acct = "", bin = "";
-                    try
-                    {
-                        using var sk = svcRoot?.OpenSubKey(name);
-                        if (sk is not null)
-                        {
-                            startMode = Convert.ToInt32(sk.GetValue("Start") ?? -1) switch
-                            {
-                                2 => "Auto", 3 => "Manual", 4 => "Disabled", 0 => "Boot", 1 => "System", _ => "Unknown"
-                            };
-                            acct = sk.GetValue("ObjectName")?.ToString() ?? "";
-                            bin = sk.GetValue("ImagePath")?.ToString() ?? "";
-                        }
-                    }
-                    catch { }
-                    list.Add(new ServiceRow
-                    {
-                        Name = name, DisplayName = display, State = state,
-                        StartMode = startMode, Pid = s.dwProcessId, Account = acct, BinaryPath = bin
-                    });
-                }
-            }
-            finally { Marshal.FreeHGlobal(buf); }
+            DiagnosticLogger.Log(LogSeverity.Warning, "OpenSCManagerW", $"Failed with Win32 error {Marshal.GetLastWin32Error()}");
+            return list;
         }
-        finally { NativeMethods.CloseServiceHandle(scm); }
+        uint needed = 0, returned = 0, resume = 0;
+        NativeMethods.EnumServicesStatusExW(scm.DangerousGetHandle(), 0, NativeMethods.SERVICE_WIN32, NativeMethods.SERVICE_STATE_ALL,
+            IntPtr.Zero, 0, out needed, out returned, ref resume, null);
+        if (needed == 0 || needed > 64 * 1024 * 1024) return list;
+
+        for (var attempt = 0; attempt < 3; attempt++)
+        {
+            using var buf = new SafeHGlobalBuffer((int)needed);
+            resume = 0;
+            var ok = NativeMethods.EnumServicesStatusExW(scm.DangerousGetHandle(), 0, NativeMethods.SERVICE_WIN32, NativeMethods.SERVICE_STATE_ALL,
+                buf.Pointer, needed, out var extraNeeded, out returned, ref resume, null);
+            if (!ok)
+            {
+                var err = Marshal.GetLastWin32Error();
+                if (err == NativeMethods.ERROR_MORE_DATA && extraNeeded > 0 && extraNeeded <= 64 * 1024 * 1024)
+                {
+                    needed = extraNeeded + 4096;
+                    continue;
+                }
+                DiagnosticLogger.Log(LogSeverity.Warning, "EnumServicesStatusExW", $"Failed with Win32 error {err}");
+                return list;
+            }
+
+            var size = Marshal.SizeOf<NativeMethods.EnumServiceStatusProcess>();
+            using var svcRoot = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Services");
+            for (var i = 0; i < returned; i++)
+            {
+                var s = Marshal.PtrToStructure<NativeMethods.EnumServiceStatusProcess>(IntPtr.Add(buf.Pointer, i * size));
+                var name = Marshal.PtrToStringUni(s.lpServiceName) ?? "";
+                var display = Marshal.PtrToStringUni(s.lpDisplayName) ?? name;
+                var state = s.dwCurrentState switch
+                {
+                    1 => "Stopped", 2 => "StartPending", 3 => "StopPending", 4 => "Running",
+                    5 => "ContinuePending", 6 => "PausePending", 7 => "Paused", _ => s.dwCurrentState.ToString()
+                };
+                string startMode = "Unknown", acct = "", bin = "";
+                try
+                {
+                    using var sk = svcRoot?.OpenSubKey(name);
+                    if (sk is not null)
+                    {
+                        startMode = Convert.ToInt32(sk.GetValue("Start") ?? -1) switch
+                        {
+                            2 => "Auto", 3 => "Manual", 4 => "Disabled", 0 => "Boot", 1 => "System", _ => "Unknown"
+                        };
+                        acct = sk.GetValue("ObjectName")?.ToString() ?? "";
+                        bin = sk.GetValue("ImagePath")?.ToString() ?? "";
+                    }
+                }
+                catch (Exception ex) { DiagnosticLogger.Log(LogSeverity.Warning, $"ServiceReg:{name}", ex.Message); }
+                list.Add(new ServiceRow
+                {
+                    Name = name, DisplayName = display, State = state,
+                    StartMode = startMode, Pid = s.dwProcessId, Account = acct, BinaryPath = bin
+                });
+            }
+            break;
+        }
         var ordered = list.OrderBy(s => s.Name, StringComparer.OrdinalIgnoreCase).ToList();
         lock (_cacheLock) { _servicesCache = (ordered, DateTime.UtcNow); }
         return ordered;
@@ -1485,33 +1697,64 @@ public sealed class DiagnosticsEngine
 
     public static (bool Ok, string Message) ControlServiceNative(string serviceName, string action)
     {
-        if (!IsElevated()) return (false, "[BLOCKED] Controlling Windows services requires Administrator privileges.");
-        var scm = NativeMethods.OpenSCManagerW(null, null, NativeMethods.SC_MANAGER_CONNECT);
-        if (scm == IntPtr.Zero) return (false, $"[ERROR] OpenSCManager failed ({Marshal.GetLastWin32Error()}).");
-        try
+        var elev = IsElevated();
+        if (action is "Stop" or "Restart" && SecurityPolicy.ProtectedServices.Contains(serviceName))
         {
-            uint access = NativeMethods.SERVICE_START | NativeMethods.SERVICE_STOP | NativeMethods.SERVICE_QUERY_STATUS;
-            var svc = NativeMethods.OpenServiceW(scm, serviceName, access);
-            if (svc == IntPtr.Zero) return (false, $"[ERROR] OpenService('{serviceName}') failed ({Marshal.GetLastWin32Error()}).");
-            try
-            {
-                if (action is "Stop" or "Restart")
-                {
-                    if (!NativeMethods.ControlService(svc, NativeMethods.SERVICE_CONTROL_STOP, out _) && action == "Stop")
-                        return (false, $"[ERROR] Stop failed ({Marshal.GetLastWin32Error()}).");
-                    if (action == "Restart") Thread.Sleep(800);
-                }
-                if (action is "Start" or "Restart")
-                {
-                    if (!NativeMethods.StartServiceW(svc, 0, null))
-                        return (false, $"[ERROR] Start failed ({Marshal.GetLastWin32Error()}).");
-                }
-                lock (_cacheLock) { _servicesCache = null; }
-                return (true, $"[OK] {action} sent to service '{serviceName}'.");
-            }
-            finally { NativeMethods.CloseServiceHandle(svc); }
+            var blocked = $"[BLOCKED] '{serviceName}' is a critical protected Windows service.";
+            DiagnosticLogger.AuditAction($"Service:{action}", serviceName, false, blocked, elev);
+            return (false, blocked);
         }
-        finally { NativeMethods.CloseServiceHandle(scm); }
+        var (allowed, reason) = SecurityPolicy.CheckActionAllowed($"Service:{action}", serviceName, requiresElevation: true, elev);
+        if (!allowed) return (false, reason);
+
+        using var scm = new SafeScmHandle(NativeMethods.OpenSCManagerW(null, null, NativeMethods.SC_MANAGER_CONNECT));
+        if (scm.IsInvalid)
+        {
+            var msg = $"[ERROR] OpenSCManager failed (Win32 {Marshal.GetLastWin32Error()}).";
+            DiagnosticLogger.AuditAction($"Service:{action}", serviceName, false, msg, elev);
+            return (false, msg);
+        }
+        uint access = NativeMethods.SERVICE_START | NativeMethods.SERVICE_STOP | NativeMethods.SERVICE_QUERY_STATUS;
+        using var svc = new SafeScmHandle(NativeMethods.OpenServiceW(scm.DangerousGetHandle(), serviceName, access));
+        if (svc.IsInvalid)
+        {
+            var msg = $"[ERROR] OpenService('{serviceName}') failed (Win32 {Marshal.GetLastWin32Error()}).";
+            DiagnosticLogger.AuditAction($"Service:{action}", serviceName, false, msg, elev);
+            return (false, msg);
+        }
+
+        if (action is "Stop" or "Restart")
+        {
+            if (!NativeMethods.ControlService(svc.DangerousGetHandle(), NativeMethods.SERVICE_CONTROL_STOP, out _) && action == "Stop")
+            {
+                var msg = $"[ERROR] Stop failed (Win32 {Marshal.GetLastWin32Error()}).";
+                DiagnosticLogger.AuditAction("Service:Stop", serviceName, false, msg, elev);
+                return (false, msg);
+            }
+            if (action == "Restart")
+            {
+                var deadline = Environment.TickCount64 + 6000;
+                while (Environment.TickCount64 < deadline)
+                {
+                    if (NativeMethods.QueryServiceStatus(svc.DangerousGetHandle(), out var st) && st.dwCurrentState == NativeMethods.SERVICE_STOPPED)
+                        break;
+                    Thread.Sleep(250);
+                }
+            }
+        }
+        if (action is "Start" or "Restart")
+        {
+            if (!NativeMethods.StartServiceW(svc.DangerousGetHandle(), 0, null))
+            {
+                var msg = $"[ERROR] Start failed (Win32 {Marshal.GetLastWin32Error()}).";
+                DiagnosticLogger.AuditAction($"Service:{action}", serviceName, false, msg, elev);
+                return (false, msg);
+            }
+        }
+        lock (_cacheLock) { _servicesCache = null; }
+        var okMsg = $"[OK] {action} completed for service '{serviceName}'.";
+        DiagnosticLogger.AuditAction($"Service:{action}", serviceName, true, okMsg, elev);
+        return (true, okMsg);
     }
 
     public static List<DriverRow> GetPnpFaults()
@@ -1568,41 +1811,63 @@ public sealed class DiagnosticsEngine
     public static List<DriverRow> GetKernelDrivers()
     {
         var list = new List<DriverRow>();
-        var scm = NativeMethods.OpenSCManagerW(null, null, NativeMethods.SC_MANAGER_ENUMERATE_SERVICE);
-        if (scm == IntPtr.Zero) return list;
-        try
+        using var scm = new SafeScmHandle(NativeMethods.OpenSCManagerW(null, null, NativeMethods.SC_MANAGER_ENUMERATE_SERVICE));
+        if (scm.IsInvalid)
         {
-            uint needed = 0, returned = 0, resume = 0;
-            NativeMethods.EnumServicesStatusExW(scm, 0, NativeMethods.SERVICE_DRIVER, NativeMethods.SERVICE_ACTIVE,
-                IntPtr.Zero, 0, out needed, out returned, ref resume, null);
-            if (needed == 0) return list;
-            var buf = Marshal.AllocHGlobal((int)needed);
-            try
+            DiagnosticLogger.Log(LogSeverity.Warning, "GetKernelDrivers", $"OpenSCManagerW failed with Win32 error {Marshal.GetLastWin32Error()}");
+            return list;
+        }
+        const uint maxDriverBuf = 32u * 1024u * 1024u;
+        uint needed = 0, returned = 0, resume = 0;
+        NativeMethods.EnumServicesStatusExW(scm.DangerousGetHandle(), 0, NativeMethods.SERVICE_DRIVER, NativeMethods.SERVICE_ACTIVE,
+            IntPtr.Zero, 0, out needed, out returned, ref resume, null);
+        if (needed == 0 || needed > maxDriverBuf) return list;
+
+        for (var attempt = 0; attempt < 3; attempt++)
+        {
+            using var buf = new SafeHGlobalBuffer((int)needed);
+            resume = 0;
+            var ok = NativeMethods.EnumServicesStatusExW(scm.DangerousGetHandle(), 0, NativeMethods.SERVICE_DRIVER, NativeMethods.SERVICE_ACTIVE,
+                buf.Pointer, (uint)buf.Size, out var extraNeeded, out returned, ref resume, null);
+            var err = Marshal.GetLastWin32Error();
+            if (!ok && err == NativeMethods.ERROR_MORE_DATA && extraNeeded > 0 && needed + extraNeeded <= maxDriverBuf)
             {
-                resume = 0;
-                if (!NativeMethods.EnumServicesStatusExW(scm, 0, NativeMethods.SERVICE_DRIVER, NativeMethods.SERVICE_ACTIVE,
-                        buf, needed, out _, out returned, ref resume, null))
-                    return list;
-                var size = Marshal.SizeOf<NativeMethods.EnumServiceStatusProcess>();
-                using var svcRoot = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Services");
-                for (var i = 0; i < returned; i++)
+                needed += extraNeeded + 4096;
+                continue;
+            }
+            if (!ok)
+            {
+                DiagnosticLogger.Log(LogSeverity.Warning, "GetKernelDrivers", $"EnumServicesStatusExW failed with Win32 error {err}");
+                break;
+            }
+
+            var size = Marshal.SizeOf<NativeMethods.EnumServiceStatusProcess>();
+            var maxRows = buf.Size / size;
+            var count = Math.Min((int)returned, maxRows);
+            using var svcRoot = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Services");
+            for (var i = 0; i < count; i++)
+            {
+                var s = Marshal.PtrToStructure<NativeMethods.EnumServiceStatusProcess>(IntPtr.Add(buf.Pointer, i * size));
+                var name = Marshal.PtrToStringUni(s.lpServiceName) ?? "";
+                var disp = Marshal.PtrToStringUni(s.lpDisplayName) ?? name;
+                string bin = "", start = "Unknown";
+                try
                 {
-                    var s = Marshal.PtrToStructure<NativeMethods.EnumServiceStatusProcess>(IntPtr.Add(buf, i * size));
-                    var name = Marshal.PtrToStringUni(s.lpServiceName) ?? "";
-                    var disp = Marshal.PtrToStringUni(s.lpDisplayName) ?? name;
-                    string bin = "", start = "Unknown";
                     using var sk = svcRoot?.OpenSubKey(name);
                     if (sk is not null)
                     {
                         bin = sk.GetValue("ImagePath")?.ToString() ?? "";
                         start = Convert.ToInt32(sk.GetValue("Start") ?? -1) switch { 0 => "Boot", 1 => "System", 2 => "Auto", 3 => "Manual", 4 => "Disabled", _ => "Unknown" };
                     }
-                    list.Add(new DriverRow { Name = name, DisplayName = disp, State = "Running", StartMode = start, Path = bin });
                 }
+                catch (Exception ex)
+                {
+                    DiagnosticLogger.Log(LogSeverity.Warning, "GetKernelDrivers.Reg", $"{name}: {ex.Message}");
+                }
+                list.Add(new DriverRow { Name = name, DisplayName = disp, State = "Running", StartMode = start, Path = bin });
             }
-            finally { Marshal.FreeHGlobal(buf); }
+            break;
         }
-        finally { NativeMethods.CloseServiceHandle(scm); }
         return list.OrderBy(d => d.Name).ToList();
     }
 
@@ -1690,8 +1955,9 @@ public sealed class DiagnosticsEngine
     public static (bool Ok, string Message) ToggleStartupEntry(StartupRow row)
     {
         if (!row.CanToggle) return (false, "[INFO] Startup folder entries are managed directly in Explorer.");
-        if (row.RegistryHive == "HKLM" && !IsElevated())
-            return (false, "[BLOCKED] Toggling HKLM startup items requires Administrator privileges.");
+        var elev = IsElevated();
+        var (allowed, reason) = SecurityPolicy.CheckActionAllowed("ToggleStartup", $"{row.RegistryHive}\\{row.Name}", requiresElevation: row.RegistryHive == "HKLM", elev);
+        if (!allowed) return (false, reason);
         try
         {
             var root = row.RegistryHive == "HKCU" ? Registry.CurrentUser : Registry.LocalMachine;
@@ -1706,7 +1972,9 @@ public sealed class DiagnosticsEngine
             using var dst = root.CreateSubKey(dstSub, writable: true);
             dst.SetValue(row.Name, val);
             src.DeleteValue(row.Name);
-            return (true, $"[OK] {(row.IsEnabled ? "Disabled" : "Enabled")} startup entry '{row.Name}'.");
+            var msg = $"[OK] {(row.IsEnabled ? "Disabled" : "Enabled")} startup entry '{row.Name}'.";
+            DiagnosticLogger.AuditAction("ToggleStartup", $"{row.RegistryHive}\\{row.Name}", true, msg, elev);
+            return (true, msg);
         }
         catch (Exception ex) { return (false, $"[ERROR] {ex.Message}"); }
     }
@@ -2013,37 +2281,45 @@ public sealed class DiagnosticsEngine
     public static List<PrivilegeRow> GetTokenPrivileges()
     {
         var list = new List<PrivilegeRow>();
-        if (!NativeMethods.OpenProcessToken(Process.GetCurrentProcess().Handle, NativeMethods.TOKEN_QUERY, out var token))
-            return list;
-        try
+        using var curProc = Process.GetCurrentProcess();
+        if (!NativeMethods.OpenProcessToken(curProc.Handle, NativeMethods.TOKEN_QUERY, out var rawToken))
         {
-            NativeMethods.GetTokenInformation(token, NativeMethods.TokenPrivilegesClass, IntPtr.Zero, 0, out var len);
-            var buf = Marshal.AllocHGlobal(len);
-            try
-            {
-                if (!NativeMethods.GetTokenInformation(token, NativeMethods.TokenPrivilegesClass, buf, len, out _))
-                    return list;
-                var count = Marshal.ReadInt32(buf);
-                var offset = IntPtr.Add(buf, 4);
-                var size = Marshal.SizeOf<NativeMethods.LuidAndAttributes>();
-                for (var i = 0; i < count; i++)
-                {
-                    var e = Marshal.PtrToStructure<NativeMethods.LuidAndAttributes>(IntPtr.Add(offset, i * size));
-                    var sb = new StringBuilder(128);
-                    var cch = sb.Capacity;
-                    if (NativeMethods.LookupPrivilegeNameW(null, ref e.Luid, sb, ref cch))
-                    {
-                        list.Add(new PrivilegeRow
-                        {
-                            Name = sb.ToString(),
-                            State = (e.Attributes & NativeMethods.SE_PRIVILEGE_ENABLED) != 0 ? "Enabled" : "Disabled"
-                        });
-                    }
-                }
-            }
-            finally { Marshal.FreeHGlobal(buf); }
+            DiagnosticLogger.Log(LogSeverity.Warning, "OpenProcessToken", $"Failed with Win32 error {Marshal.GetLastWin32Error()}");
+            return list;
         }
-        finally { NativeMethods.CloseHandle(token); }
+        using var token = new SafeWin32Handle(rawToken);
+        NativeMethods.GetTokenInformation(token.DangerousGetHandle(), NativeMethods.TokenPrivilegesClass, IntPtr.Zero, 0, out var len);
+        var probeErr = Marshal.GetLastWin32Error();
+        if (probeErr != NativeMethods.ERROR_INSUFFICIENT_BUFFER || len <= 4)
+        {
+            DiagnosticLogger.Log(LogSeverity.Warning, "GetTokenInformation", $"Probe failed (err={probeErr}, len={len})");
+            return list;
+        }
+        using var buf = new SafeHGlobalBuffer(len);
+        if (!NativeMethods.GetTokenInformation(token.DangerousGetHandle(), NativeMethods.TokenPrivilegesClass, buf.Pointer, len, out _))
+        {
+            DiagnosticLogger.Log(LogSeverity.Warning, "GetTokenInformation", $"Query failed (err={Marshal.GetLastWin32Error()})");
+            return list;
+        }
+        var count = Marshal.ReadInt32(buf.Pointer);
+        var size = Marshal.SizeOf<NativeMethods.LuidAndAttributes>();
+        var maxCount = Math.Max(0, (len - 4) / size);
+        if (count > maxCount) count = maxCount;
+        var offset = IntPtr.Add(buf.Pointer, 4);
+        for (var i = 0; i < count; i++)
+        {
+            var e = Marshal.PtrToStructure<NativeMethods.LuidAndAttributes>(IntPtr.Add(offset, i * size));
+            var sb = new StringBuilder(128);
+            var cch = sb.Capacity;
+            if (NativeMethods.LookupPrivilegeNameW(null, ref e.Luid, sb, ref cch))
+            {
+                list.Add(new PrivilegeRow
+                {
+                    Name = sb.ToString(),
+                    State = (e.Attributes & NativeMethods.SE_PRIVILEGE_ENABLED) != 0 ? "Enabled" : "Disabled"
+                });
+            }
+        }
         return list.OrderBy(p => p.State == "Enabled" ? 0 : 1).ThenBy(p => p.Name).ToList();
     }
 
@@ -2061,30 +2337,54 @@ public sealed class DiagnosticsEngine
             cbStruct = (uint)Marshal.SizeOf<NativeMethods.WinTrustFileInfo>(),
             pcwszFilePath = filePath
         };
-        var pFile = Marshal.AllocHGlobal(Marshal.SizeOf(fileInfo));
         uint status;
+        using var pFile = new SafeHGlobalBuffer(Marshal.SizeOf<NativeMethods.WinTrustFileInfo>());
+        var marshaled = false;
+        var data = new NativeMethods.WinTrustData
+        {
+            cbStruct = (uint)Marshal.SizeOf<NativeMethods.WinTrustData>(),
+            dwUIChoice = NativeMethods.WTD_UI_NONE,
+            fdwRevocationChecks = NativeMethods.WTD_REVOKE_NONE,
+            dwUnionChoice = NativeMethods.WTD_CHOICE_FILE,
+            pFile = pFile.Pointer,
+            dwStateAction = NativeMethods.WTD_STATEACTION_VERIFY
+        };
         try
         {
-            Marshal.StructureToPtr(fileInfo, pFile, false);
-            var data = new NativeMethods.WinTrustData
-            {
-                cbStruct = (uint)Marshal.SizeOf<NativeMethods.WinTrustData>(),
-                dwUIChoice = 2, fdwRevocationChecks = 0, dwUnionChoice = 1, pFile = pFile, dwStateAction = 0
-            };
+            Marshal.StructureToPtr(fileInfo, pFile.Pointer, false);
+            marshaled = true;
             status = NativeMethods.WinVerifyTrust(IntPtr.Zero, NativeMethods.WINTRUST_ACTION_GENERIC_VERIFY_V2, ref data);
         }
-        finally { Marshal.FreeHGlobal(pFile); }
+        finally
+        {
+            if (data.hWVTStateData != IntPtr.Zero)
+            {
+                data.dwStateAction = NativeMethods.WTD_STATEACTION_CLOSE;
+                _ = NativeMethods.WinVerifyTrust(IntPtr.Zero, NativeMethods.WINTRUST_ACTION_GENERIC_VERIFY_V2, ref data);
+            }
+            if (marshaled)
+                Marshal.DestroyStructure<NativeMethods.WinTrustFileInfo>(pFile.Pointer);
+        }
 
         string signer = "Unsigned / No X.509 certificate", issuer = "N/A", thumb = "N/A", range = "N/A";
         try
         {
-            using var cert = X509CertificateLoader.LoadCertificateFromFile(filePath);
+#pragma warning disable SYSLIB0057 // Extract Authenticode signer embedded in PE binary (LoadCertificateFromFile does not parse PE Authenticode tables)
+            using var cert = new X509Certificate2(X509Certificate.CreateFromSignedFile(filePath));
+#pragma warning restore SYSLIB0057
             signer = cert.Subject;
             issuer = cert.Issuer;
             thumb = cert.Thumbprint;
             range = $"{cert.NotBefore:yyyy-MM-dd} → {cert.NotAfter:yyyy-MM-dd}";
         }
-        catch { }
+        catch (CryptographicException)
+        {
+            // Expected for unsigned binaries.
+        }
+        catch (Exception ex)
+        {
+            DiagnosticLogger.Log(LogSeverity.Warning, "AuthenticodeCertExtract", $"{Path.GetFileName(filePath)}: {ex.Message}");
+        }
 
         return new BinaryVerifyResult
         {
@@ -2270,6 +2570,13 @@ public sealed class DiagnosticsEngine
 
     public static (int Deleted, int Skipped, long FreedBytes) DeleteSelectedTempFiles(IEnumerable<TempFileRow> files)
     {
+        var elev = IsElevated();
+        var (allowed, reason) = SecurityPolicy.CheckActionAllowed("DeleteTempFiles", "LocalAppData\\Temp", requiresElevation: false, elev);
+        if (!allowed)
+        {
+            DiagnosticLogger.Log(LogSeverity.Warning, "DeleteTempFiles", reason);
+            return (0, files.Count(f => f.IsSelected), 0);
+        }
         var temp = Path.GetFullPath(Path.GetTempPath()).TrimEnd('\\');
         var cutoff = DateTime.Now.AddDays(-7);
         int deleted = 0, skipped = 0; long freed = 0;
@@ -2288,8 +2595,14 @@ public sealed class DiagnosticsEngine
                 }
                 else skipped++;
             }
-            catch { skipped++; }
+            catch (Exception ex)
+            {
+                skipped++;
+                DiagnosticLogger.Log(LogSeverity.Warning, "DeleteTempFiles", $"{row.Name}: {ex.Message}");
+            }
         }
+        DiagnosticLogger.AuditAction("DeleteTempFiles", "LocalAppData\\Temp", true,
+            $"Deleted {deleted} file(s), skipped {skipped}, freed {FormatBytes((ulong)Math.Max(0, freed))}.", elev);
         return (deleted, skipped, freed);
     }
 
@@ -2681,8 +2994,8 @@ public sealed class DiagnosticsEngine
                 {
                     var psi = new ProcessStartInfo(pcfg, "/list") { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true };
                     using var p = Process.Start(psi);
-                    var txt = p!.StandardOutput.ReadToEnd();
-                    p.WaitForExit(3000);
+                    var txt = p is null ? "" : p.StandardOutput.ReadToEnd();
+                    p?.WaitForExit(3000);
                     var parsed = new List<PowerPlanRow>();
                     foreach (Match m in Regex.Matches(txt, @"GUID:\s*([0-9a-fA-F\-]{36})\s+\(([^)]+)\)(\s*\*)?"))
                     {
@@ -2696,7 +3009,7 @@ public sealed class DiagnosticsEngine
                     }
                     if (parsed.Count > 0) list = parsed;
                 }
-                catch { }
+                catch (Exception ex) { DiagnosticLogger.Log(LogSeverity.Warning, "GetPowerPlans:powercfg", ex.Message); }
             }
         }
         if (list.Count == 0)
@@ -2711,16 +3024,23 @@ public sealed class DiagnosticsEngine
 
     public static (bool Ok, string Message) SetPowerSchemeNative(string guidText, string label)
     {
-        if (!IsElevated()) return (false, "[BLOCKED] Changing the active power scheme requires Administrator privileges.");
-        var g = Guid.Parse(guidText);
+        var elev = IsElevated();
+        var (allowed, reason) = SecurityPolicy.CheckActionAllowed("SetPowerScheme", label, requiresElevation: true, elev);
+        if (!allowed) return (false, reason);
+        if (!Guid.TryParse(guidText, out var g))
+            return (false, $"[ERROR] Invalid power scheme GUID: '{guidText}'.");
         var rc = NativeMethods.PowerSetActiveScheme(IntPtr.Zero, ref g);
         if (rc == 0) lock (_cacheLock) { _powerPlansCache = null; }
-        return rc == 0 ? (true, $"[OK] Activated '{label}' ({guidText}).") : (false, $"[ERROR] PowerSetActiveScheme returned {rc}.");
+        var msg = rc == 0 ? $"[OK] Activated '{label}' ({guidText})." : $"[ERROR] PowerSetActiveScheme returned {rc}.";
+        DiagnosticLogger.AuditAction("SetPowerScheme", label, rc == 0, msg, elev);
+        return (rc == 0, msg);
     }
 
     public static (bool Ok, string Message) AddAndActivateUltimatePerformance()
     {
-        if (!IsElevated()) return (false, "[BLOCKED] Adding/activating Ultimate Performance requires Administrator privileges.");
+        var elev = IsElevated();
+        var (allowed, reason) = SecurityPolicy.CheckActionAllowed("AddPowerScheme", "WNTDC Ultimate Performance", requiresElevation: true, elev);
+        if (!allowed) return (false, reason);
         var existing = GetPowerPlans().FirstOrDefault(p =>
             p.Name.Contains("Ultimate Performance", StringComparison.OrdinalIgnoreCase));
         if (existing is not null)
@@ -2949,7 +3269,9 @@ public sealed class DiagnosticsEngine
 
     public async Task<(bool Ok, string Message)> StartWprTraceAsync()
     {
-        if (!IsElevated()) return (false, "[BLOCKED] ETW capture requires Administrator privileges.");
+        var elev = IsElevated();
+        var (allowed, reason) = SecurityPolicy.CheckActionAllowed("StartWprTrace", "GeneralProfile", requiresElevation: true, elev);
+        if (!allowed) return (false, reason);
         if (WprTraceOwnedByConsole) return (false, $"[INFO] Already recording to {WprTraceOutputPath}");
         var wpr = FindTool("wpr.exe");
         if (wpr is null) return (false, "[ERROR] wpr.exe not found.");
@@ -3049,7 +3371,7 @@ public sealed class DiagnosticsEngine
 
         var obj = new
         {
-            Product = "Windows NT Diagnostic Console v5.5",
+            Product = "Windows NT Diagnostic Console v5.6.0",
             CapturedAt = DateTimeOffset.Now,
             Machine = Environment.MachineName,
             User = Environment.UserName,
@@ -3069,7 +3391,7 @@ public sealed class DiagnosticsEngine
         if (!asText) return JsonSerializer.Serialize(obj, new JsonSerializerOptions { WriteIndented = true });
 
         var sb = new StringBuilder();
-        sb.AppendLine("WINDOWS NT DIAGNOSTIC CONSOLE v5.5 — ENTERPRISE SYSTEM AUDIT");
+        sb.AppendLine("WINDOWS NT DIAGNOSTIC CONSOLE v5.6.0 — ENTERPRISE SYSTEM AUDIT");
         sb.AppendLine($"Captured   : {obj.CapturedAt:O}");
         sb.AppendLine($"Host/User  : {obj.Machine} / {obj.User} | Elevated: {obj.Elevated}");
         sb.AppendLine($"Uptime     : {uptimeText}");

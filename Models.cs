@@ -12,6 +12,11 @@ public sealed class AppEntry
     public string Path { get; set; } = "";
     public string Status { get; set; } = "STOPPED";
     public bool IsRunning => Status == "RUNNING";
+    public string Source { get; set; } = "Unknown";
+    public string Category { get; set; } = "Application";
+    public string Publisher { get; set; } = "";
+    public bool IsExcluded { get; set; }
+    public string ExclusionReason { get; set; } = "";
 }
 
 public sealed class ProcessRow
@@ -327,6 +332,9 @@ public sealed class ThermalZoneRow
 public sealed class GpuMetrics
 {
     public bool Valid { get; set; }
+    public string Vendor { get; set; } = "Unknown";
+    public string AdapterName { get; set; } = "";
+    public MetricOrigin Origin { get; set; } = MetricOrigin.Unavailable;
     public string Error { get; set; } = "";
     public string VramUsed { get; set; } = "N/A";
     public string VramTotal { get; set; } = "N/A";
@@ -336,6 +344,10 @@ public sealed class GpuMetrics
     public string CoreClock { get; set; } = "N/A";
     public string MemClock { get; set; } = "N/A";
     public string PState { get; set; } = "N/A";
+    public double? LoadPercentValue { get; set; }
+    public double? VramPercentValue { get; set; }
+    public double? TempCelsiusValue { get; set; }
+    public double? PowerWattsValue { get; set; }
 }
 
 public sealed class BatteryMetrics

@@ -4,7 +4,7 @@ using System.Text;
 namespace WntdcNative;
 
 /// <summary>
-/// Complete pure Win32 P/Invoke surface for Windows NT Diagnostic Console v5.5.
+/// Complete pure Win32 P/Invoke surface for Windows NT Diagnostic Console v5.6.0.
 /// Zero PowerShell (pwsh.exe / powershell.exe) invocations.
 /// </summary>
 internal static class NativeMethods
@@ -17,10 +17,15 @@ internal static class NativeMethods
     [DllImport("dwmapi.dll", PreserveSig = true)]
     internal static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int value, int valueSize);
 
+    // ---- Common Win32 Error Codes ----
+    internal const int ERROR_ACCESS_DENIED = 5;
+    internal const int ERROR_INSUFFICIENT_BUFFER = 122;
+    internal const int ERROR_MORE_DATA = 234;
+
     // ---- kernel32.dll (CPU, Memory, Uptime, Power) ----
     [DllImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
-    internal static extern bool GetSystemTimes(out long idleTime, out long kernelTime, out long userTime);
+    internal static extern bool GetSystemTimes(out ulong idleTime, out ulong kernelTime, out ulong userTime);
 
     [DllImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
@@ -136,8 +141,13 @@ internal static class NativeMethods
     internal const uint SC_MANAGER_ENUMERATE_SERVICE = 0x0004;
     internal const uint SERVICE_WIN32 = 0x00000030;
     internal const uint SERVICE_DRIVER = 0x0000000B;
-    internal const uint SERVICE_STATE_ALL = 0x00000003;
     internal const uint SERVICE_ACTIVE = 0x00000001;
+    internal const uint SERVICE_INACTIVE = 0x00000002;
+    internal const uint SERVICE_STATE_ALL = 0x00000003;
+    internal const uint SERVICE_STOPPED = 0x00000001;
+    internal const uint SERVICE_START_PENDING = 0x00000002;
+    internal const uint SERVICE_STOP_PENDING = 0x00000003;
+    internal const uint SERVICE_RUNNING = 0x00000004;
     internal const uint SERVICE_START = 0x0010;
     internal const uint SERVICE_STOP = 0x0020;
     internal const uint SERVICE_QUERY_STATUS = 0x0004;
@@ -242,18 +252,18 @@ internal static class NativeMethods
     internal const int UDP_TABLE_OWNER_PID = 1;
 
     [DllImport("iphlpapi.dll", SetLastError = true)]
-    internal static extern int GetIpNetTable(IntPtr pIpNetTable, ref int pdwSize, bool bOrder);
+    internal static extern int GetIpNetTable(IntPtr pIpNetTable, ref int pdwSize, [MarshalAs(UnmanagedType.Bool)] bool bOrder);
 
     [DllImport("iphlpapi.dll", SetLastError = true)]
     internal static extern int FlushIpNetTable(uint dwIfIndex);
 
     [DllImport("iphlpapi.dll", SetLastError = true)]
     internal static extern uint GetExtendedTcpTable(
-        IntPtr pTcpTable, ref int pdwSize, bool bOrder, int ulAf, int tableClass, uint reserved);
+        IntPtr pTcpTable, ref int pdwSize, [MarshalAs(UnmanagedType.Bool)] bool bOrder, int ulAf, int tableClass, uint reserved);
 
     [DllImport("iphlpapi.dll", SetLastError = true)]
     internal static extern uint GetExtendedUdpTable(
-        IntPtr pUdpTable, ref int pdwSize, bool bOrder, int ulAf, int tableClass, uint reserved);
+        IntPtr pUdpTable, ref int pdwSize, [MarshalAs(UnmanagedType.Bool)] bool bOrder, int ulAf, int tableClass, uint reserved);
 
     [DllImport("iphlpapi.dll", SetLastError = true)]
     internal static extern int GetBestInterface(uint dwDestAddr, out uint pdwBestIfIndex);
@@ -371,6 +381,13 @@ internal static class NativeMethods
     }
 
     // ---- wintrust.dll (Native Authenticode Signature Check) ----
+    internal const uint WTD_UI_NONE = 2;
+    internal const uint WTD_REVOKE_NONE = 0;
+    internal const uint WTD_CHOICE_FILE = 1;
+    internal const uint WTD_STATEACTION_IGNORE = 0;
+    internal const uint WTD_STATEACTION_VERIFY = 1;
+    internal const uint WTD_STATEACTION_CLOSE = 2;
+
     internal static readonly Guid WINTRUST_ACTION_GENERIC_VERIFY_V2 =
         new("00AAC56B-CD44-11d0-8CC2-00C04FC295EE");
 
@@ -401,5 +418,19 @@ internal static class NativeMethods
         internal string? pwszURLReference;
         internal uint dwProvFlags;
         internal uint dwUIContext;
+        internal IntPtr pSignatureSettings;
     }
+
+    // ---- wlanapi.dll (Native Wi-Fi Interface Enumeration) ----
+    [DllImport("wlanapi.dll")]
+    internal static extern uint WlanOpenHandle(uint dwClientVersion, IntPtr pReserved, out uint pdwNegotiatedVersion, out IntPtr phClientHandle);
+
+    [DllImport("wlanapi.dll")]
+    internal static extern uint WlanCloseHandle(IntPtr hClientHandle, IntPtr pReserved);
+
+    [DllImport("wlanapi.dll")]
+    internal static extern uint WlanEnumInterfaces(IntPtr hClientHandle, IntPtr pReserved, out IntPtr ppInterfaceList);
+
+    [DllImport("wlanapi.dll")]
+    internal static extern void WlanFreeMemory(IntPtr pMemory);
 }

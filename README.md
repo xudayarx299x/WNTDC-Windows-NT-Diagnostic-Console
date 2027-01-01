@@ -1,8 +1,8 @@
 <p align="center">
-  <img src="docs/assets/banner.jpg" alt="Windows NT Diagnostic Console v5.5 Banner" width="100%" />
+  <img src="docs/assets/banner.jpg" alt="Windows NT Diagnostic Console v5.6.0 Banner" width="100%" />
 </p>
 
-<h1 align="center">Windows NT Diagnostic Console (WNTDC) v5.5</h1>
+<h1 align="center">Windows NT Diagnostic Console (WNTDC) v5.6.0</h1>
 
 <p align="center">
   <strong>Enterprise-grade, zero-PowerShell native Windows diagnostics & telemetry console built with .NET 10 WPF, Win32 P/Invoke, Registry, WMI/CIM, COM & PDH.</strong>
@@ -132,3 +132,12 @@ This repository includes `.github/workflows/build.yml`. Every push to `main` (or
 ## License
 
 Licensed under the [MIT License](LICENSE). Copyright © 2026 xudayarx299x.
+
+## v5.6.0 Technical Audit & Hardening Highlights
+
+- **Read-Only by Default**: System-modifying actions (kill process, service control, DNS change, temp cleanup, power scheme) are blocked until **Read-Only** is unchecked in the header and logged via the **Audit Log** button.
+- **Diagnostic Result Model & Logging**: Structured `DiagnosticResult<T>`, WMI error classification, and rotating `%LocalAppData%\WNTDC\wntdc-diagnostics.log`.
+- **Telemetry History Charts**: Collapsible `1m` / `5m` / `30m` sparkline strip backed by a fixed 1800-slot ring buffer (nullable sensors avoid plotting unsupported hardware as `0`).
+- **Multi-Vendor GPU Telemetry**: Supports NVIDIA (`nvidia-smi`), AMD, and Intel WDDM counters with explicit `[Measured]` / `[WDDM]` / `[N/A]` origin tags.
+- **Native Resource Safety**: `SafeHandle`/`SafeHGlobalBuffer` wrappers, `ERROR_INSUFFICIENT_BUFFER` / `ERROR_MORE_DATA` retries, `WinVerifyTrust` cleanup, and x64 struct layout tests.
+- **CI, Tests & Audit**: See [`docs/AUDIT_AND_ROADMAP.md`](docs/AUDIT_AND_ROADMAP.md) and run `dotnet test tests/WNTDC.Tests/WNTDC.Tests.csproj -c Release`.
